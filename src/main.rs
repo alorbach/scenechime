@@ -1,6 +1,10 @@
-use std::{env, path::Path, process::ExitCode};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
-use scenechime::{load_project, probe, replacement, timeline};
+use scenechime::{apply, load_project, probe, replacement, timeline};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -8,6 +12,15 @@ use serde_json::{Value, json};
 struct ReplacementResponse<'a> {
     ok: bool,
     episode_id: &'a str,
+    replacement: replacement::ReplacementPlan,
+}
+
+#[derive(Serialize)]
+struct AppliedReplacementResponse {
+    ok: bool,
+    episode_id: String,
+    changed: bool,
+    backup: Option<PathBuf>,
     replacement: replacement::ReplacementPlan,
 }
 
@@ -30,7 +43,7 @@ fn run() -> Result<String, Value> {
     match args.as_slice() {
         [command] if matches!(command.to_str(), Some("--help" | "-h" | "help")) => Ok(json!({
             "ok": true,
-            "commands": ["validate <project>", "plan <project>", "probe <audio-file>", "plan <project> --replace-song <song-id> <audio-file>"],
+            "commands": ["validate <project>", "plan <project>", "probe <audio-file>", "plan <project> --replace-song <song-id> <audio-file>", "replace-song <project> <song-id> <audio-file> --apply"],
             "formats": ["yaml", "json"]
         }).to_string()),
         [command, path] if command == "probe" => {
@@ -67,6 +80,26 @@ fn run() -> Result<String, Value> {
                 })
             })
         }
+        [command, project_path, song_id, audio_path, flag]
+            if command == "replace-song" && flag == "--apply" =>
+        {
+            let song_id = song_id.to_str().ok_or_else(invalid_arguments)?;
+            let result =
+                apply::replace_song(Path::new(project_path), song_id, Path::new(audio_path))?;
+            serde_json::to_string(&AppliedReplacementResponse {
+                ok: true,
+                episode_id: result.episode_id,
+                changed: result.changed,
+                backup: result.backup,
+                replacement: result.replacement,
+            })
+            .map_err(|error| {
+                json!({
+                    "code": "serialization_failed",
+                    "message": error.to_string()
+                })
+            })
+        }
         _ => Err(invalid_arguments()),
     }
 }
@@ -74,6 +107,6 @@ fn run() -> Result<String, Value> {
 fn invalid_arguments() -> Value {
     json!({
         "code": "invalid_arguments",
-        "message": "Usage: scenechime validate <project> | plan <project> [--replace-song <song-id> <audio-file>] | probe <audio-file>"
+        "message": "Usage: scenechime validate <project> | plan <project> [--replace-song <song-id> <audio-file>] | probe <audio-file> | replace-song <project> <song-id> <audio-file> --apply"
     })
 }

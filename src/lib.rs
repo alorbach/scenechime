@@ -2,6 +2,7 @@ use std::{fs, path::Path};
 
 use serde::Serialize;
 
+pub mod apply;
 pub mod model;
 pub mod probe;
 pub mod replacement;
@@ -16,31 +17,41 @@ pub struct LoadError {
 }
 
 pub fn load_project(path: &Path) -> Result<Project, LoadError> {
-    let extension = path.extension().and_then(|value| value.to_str());
-    let parse_json = match extension.map(str::to_ascii_lowercase).as_deref() {
-        Some("json") => true,
-        Some("yaml" | "yml") => false,
-        _ => {
-            return Err(LoadError {
-                code: "unsupported_project_format",
-                message: "Expected a .yaml, .yml or .json project file.".into(),
-            });
-        }
-    };
-
+    let format = ProjectFormat::from_path(path)?;
     let source = fs::read_to_string(path).map_err(|error| LoadError {
         code: "project_read_failed",
         message: error.to_string(),
     })?;
+    format.parse(&source)
+}
 
-    let project = if parse_json {
-        serde_json::from_str(&source).map_err(|error| error.to_string())
-    } else {
-        serde_yaml_ng::from_str(&source).map_err(|error| error.to_string())
-    };
+#[derive(Clone, Copy)]
+pub(crate) enum ProjectFormat {
+    Json,
+    Yaml,
+}
 
-    project.map_err(|message| LoadError {
-        code: "project_parse_failed",
-        message,
-    })
+impl ProjectFormat {
+    pub(crate) fn from_path(path: &Path) -> Result<Self, LoadError> {
+        let extension = path.extension().and_then(|value| value.to_str());
+        match extension.map(str::to_ascii_lowercase).as_deref() {
+            Some("json") => Ok(Self::Json),
+            Some("yaml" | "yml") => Ok(Self::Yaml),
+            _ => Err(LoadError {
+                code: "unsupported_project_format",
+                message: "Expected a .yaml, .yml or .json project file.".into(),
+            }),
+        }
+    }
+
+    pub(crate) fn parse(self, source: &str) -> Result<Project, LoadError> {
+        let project = match self {
+            Self::Json => serde_json::from_str(source).map_err(|error| error.to_string()),
+            Self::Yaml => serde_yaml_ng::from_str(source).map_err(|error| error.to_string()),
+        };
+        project.map_err(|message| LoadError {
+            code: "project_parse_failed",
+            message,
+        })
+    }
 }

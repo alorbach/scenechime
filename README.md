@@ -1,6 +1,6 @@
 # SceneChime
 
-SceneChime resolves the timeline of an audio-fiction episode from a declarative YAML or JSON project. The Rust library and read-only CLI support validation, timeline planning, audio measurement and song replacement previews.
+SceneChime resolves the timeline of an audio-fiction episode from a declarative YAML or JSON project. The Rust library and CLI support validation, timeline planning, audio measurement and song replacement.
 
 ```sh
 cargo run --locked -- validate examples/episode.yaml
@@ -23,7 +23,22 @@ cargo run --locked -- plan examples/episode.yaml --replace-song song.placeholder
 
 The replacement preview keeps the current project as the baseline. It measures the supplied recording, resolves the revised timeline in memory and reports the old and new song bounds, audio length and overall length. Each entry in `replacement.shifted` contains a cue ID, kind, old and new start and end times, and a signed `delta_ms`. A song-start anchor stays fixed. Word anchors into the original song require fresh word marks and block the preview.
 
-Run `cargo test --locked --test media -- --ignored` with both FFmpeg and ffprobe on PATH for a real WAV integration test.
+## Apply a song replacement
+
+After previewing the change, use the same project, song ID and local audio path with the explicit write flag.
+
+```sh
+cargo run --locked -- replace-song examples/episode.yaml song.placeholder "new song.wav" --apply
+cargo run --locked -- plan examples/episode.yaml
+```
+
+SceneChime measures the recording again and validates the revised timeline. It updates the song's asset reference and duration, clears the placeholder flag and removes obsolete song word marks. The recording stays at its current location. Files inside the project directory use relative asset paths. External files use absolute paths.
+
+The result includes the timing changes under `replacement`. A successful edit returns `changed: true` and the path of a UTC-dated, byte-for-byte backup beside the project. The new project is written atomically in the original file format. Serialization can change formatting and remove YAML comments. To restore the original text, copy the reported backup back to the project path.
+
+Repeating the command with the same resolved asset and duration on an already updated song returns `changed: false` and `backup: null`. A persistent hidden lock file beside the project serializes concurrent SceneChime edits. Use a regular project file, as symlinked project files are rejected.
+
+Run `cargo test --locked --all-targets -- --include-ignored` with FFmpeg and ffprobe on PATH to include the real audio tests.
 
 ## Project version 1
 
