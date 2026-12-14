@@ -1,0 +1,23 @@
+Cargo.toml
+  s_514dbe00f96b6b::t_30fadf0e1c6f35 6
+LICENSE
+  s_514dbe00f96b6b::t_aa3c7295a71934 1-661
+README.md
+  s_514dbe00f96b6b::t_47659a4d8fd415 27-32
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "39c5f88a9abe92f785daa6d7a4d131a7aa581040",
+  "prompts": {},
+  "sessions": {
+    "s_514dbe00f96b6b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27648-4a06-7be3-b920-0560009878f9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    }
+  }
+}
