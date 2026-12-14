@@ -38,10 +38,12 @@ jobs:
             target: x86_64-unknown-linux-musl
           - os: windows-2022
             target: x86_64-pc-windows-msvc
-          - os: macos-15
+          - os: macos-15-intel
             target: aarch64-apple-darwin
+            mac_arch: arm64
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            mac_arch: x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -56,6 +58,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Verify macOS binary architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.mac_arch }}
+        run: lipo "target/$TARGET/release/scenechime" -verify_arch "$ARCH"
       - name: Package binary and license
         shell: bash
         env:
