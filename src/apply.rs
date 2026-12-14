@@ -1,18 +1,15 @@
 //! Apply a replacement to a local project with a synchronized original backup.
 
 use std::{
-    fs::{self, File, Metadata, OpenOptions},
-    io::{self, Write},
+    fs::{self, Metadata},
     path::{Path, PathBuf},
 };
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tempfile::NamedTempFile;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
-    ProjectFormat,
+    ProjectFormat, backup,
     model::CueKind,
     probe,
     replacement::{ReplacementPlan, plan_replacement},
@@ -58,7 +55,7 @@ pub fn replace_song(
 
     // Keep an independent inode locked across every read and the rename.
     // Leave the lock file in place so waiting processes keep using that inode.
-    let _lock = lock_project(&lock_path)?;
+    let _lock = backup::lock(&project_path)?;
     let original_metadata = project_metadata(&project_path)?;
     let original =
         fs::read_to_string(&project_path).map_err(|error| failure("project_read_failed", error))?;
@@ -127,57 +124,15 @@ pub fn replace_song(
     }
     timeline::resolve(&updated_project).map_err(|error| json!(error))?;
 
-    #[cfg(windows)]
-    if original_metadata.permissions().readonly() {
-        return Err(failure(
-            "project_write_failed",
-            "Project file is read-only.",
-        ));
-    }
-    let mut staged =
-        NamedTempFile::new_in(directory).map_err(|error| failure("project_write_failed", error))?;
-    staged
-        .write_all(updated.as_bytes())
-        .and_then(|()| {
-            staged
-                .as_file()
-                .set_permissions(original_metadata.permissions())
-        })
-        .and_then(|()| staged.as_file().sync_all())
-        .map_err(|error| failure("project_write_failed", error))?;
-
     ensure_current(&project_path, &original_metadata, &original)?;
-    let backup = write_backup(directory, filename, original.as_bytes())?;
-    let commit = (|| {
-        #[cfg(unix)]
-        sync_directory(directory).map_err(|error| failure("backup_sync_failed", error))?;
-        ensure_current(&project_path, &original_metadata, &original)?;
-        staged
-            .persist(&project_path)
-            .map_err(|error| failure("project_write_failed", error.error))?;
-        Ok::<(), Value>(())
-    })();
-    if let Err(mut error) = commit {
-        if let Err(cleanup) = fs::remove_file(&backup) {
-            error["backup"] = json!(backup);
-            error["backup_cleanup_error"] = json!(cleanup.to_string());
-        }
-        return Err(error);
-    }
-    #[cfg(unix)]
-    sync_directory(directory).map_err(|error| {
-        json!({
-            "code": "project_sync_failed",
-            "message": error.to_string(),
-            "committed": true,
-            "backup": backup,
-        })
-    })?;
+    let result = backup::write_locked(&project_path, updated.as_bytes(), original.as_bytes())?;
+    let backup: Option<PathBuf> = serde_json::from_value(result["backup"].clone())
+        .map_err(|error| failure("backup_result_invalid", error))?;
 
     Ok(AppliedReplacement {
         episode_id: project.episode_id,
         changed: true,
-        backup: Some(backup),
+        backup,
         replacement,
     })
 }
@@ -196,30 +151,6 @@ fn project_metadata(path: &Path) -> Result<Metadata, Value> {
         ));
     }
     Ok(metadata)
-}
-
-fn lock_project(path: &Path) -> Result<File, Value> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(failure(
-                "project_lock_failed",
-                "The lock path must be a regular file.",
-            ));
-        }
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            return Err(failure("project_lock_failed", error));
-        }
-        _ => {}
-    }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .map_err(|error| failure("project_lock_failed", error))?;
-    fs2::FileExt::lock_exclusive(&lock).map_err(|error| failure("project_lock_failed", error))?;
-    Ok(lock)
 }
 
 fn ensure_current(path: &Path, metadata: &Metadata, original: &str) -> Result<(), Value> {
@@ -291,36 +222,4 @@ fn update_source(
         }
     };
     updated.map_err(|error| failure("project_serialization_failed", error))
-}
-
-fn write_backup(directory: &Path, filename: &str, original: &[u8]) -> Result<PathBuf, Value> {
-    let timestamp = OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .map_err(|error| failure("backup_timestamp_failed", error))?
-        .replace(':', "-");
-    let mut staged =
-        NamedTempFile::new_in(directory).map_err(|error| failure("backup_create_failed", error))?;
-    staged
-        .write_all(original)
-        .and_then(|()| staged.as_file().sync_all())
-        .map_err(|error| failure("backup_write_failed", error))?;
-    for sequence in 0..=u32::MAX {
-        let path = directory.join(format!("{filename}.{timestamp}.{sequence}.bak"));
-        match staged.persist_noclobber(&path) {
-            Ok(_) => return Ok(path),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                staged = error.file;
-            }
-            Err(error) => return Err(failure("backup_create_failed", error.error)),
-        }
-    }
-    Err(failure(
-        "backup_create_failed",
-        "No available backup filename.",
-    ))
-}
-
-#[cfg(unix)]
-fn sync_directory(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
 }

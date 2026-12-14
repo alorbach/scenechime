@@ -1,0 +1,13 @@
+# Import and role checks
+
+Use `scenechime import-skript script.md` to preview a project from a text or Markdown script. Uppercase speaker labels such as `RONJA (leise): ...` become speech cues. Bracketed directions become cues and retain their text. The importer assigns stable identifiers in script order. Generated speech cues require recordings and timing before rendering.
+
+Use `scenechime import-legacy <root> --output <project.yaml>` to preview an episode tree containing one `manifest.json`, `mix_meta.json` and `scenes.json`. The importer resolves recordings and pictures against the tree and reconstructs the reference line starts, song slots, music, sound-effect markers, scenes, cast and title card. If the tree has exactly one SRT file, it also imports its subtitle text and timestamps. SRT subtitles during the song anchor to its start. Existing word alignment is not inferred.
+
+Both commands preview by default. Add `--apply` to write the project. `--dry-run` explicitly requests preview. An existing output with different bytes is refused. Repeating an identical import is safe. Source files are read only. The output path must have an existing parent directory and a YAML or JSON extension. Asset references are relative to that output directory. Missing or ambiguous source filenames remain unresolved so status can report them. Use a single-episode tree to avoid ambiguous manifests and media.
+
+Durations for available speech and effects come from ffprobe. Where a recording cannot be measured, speech duration is estimated from adjacent line starts and the manifest pause, and an effect without a duration gets zero duration. A post-roll pause may be inferred from the reference mix duration. Reference cue starts remain based on mix metadata. Imports require review before using the data to render a final mix.
+
+Run `scenechime check roles project.yaml` for structured findings about unlisted speakers, consecutive lines by the same non-narrator and some direction mismatches. These are heuristics and require human review. They do not establish which speaker is correct.
+
+When the chosen `scenes.json` has a `bildauftrag.md` beside it, that original is preferred even if generated briefs exist elsewhere. Its content is stored in `metadata.image_brief_markdown` and included as an appendix in the generated image brief. Recognized character names in scene notes are carried into scene metadata. Files containing obvious credentials are rejected. Generated SceneChime output folders are excluded during discovery. When multiple subtitle files are present, the episode-named SRT beside `scenes.json` takes precedence. Ambiguous choices produce an error.

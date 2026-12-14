@@ -3,11 +3,22 @@ use std::{fs, path::Path};
 use serde::Serialize;
 
 pub mod apply;
+pub mod backup;
+pub mod brief;
+pub mod edits;
+pub mod extra;
+pub mod import;
+pub mod mix;
 pub mod model;
 pub mod probe;
+pub mod qa;
+pub mod queue;
 pub mod replacement;
+pub mod sfx;
 pub mod status;
 pub mod timeline;
+pub mod tts;
+pub mod video;
 
 use model::Project;
 

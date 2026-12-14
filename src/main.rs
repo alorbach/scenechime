@@ -8,6 +8,8 @@ use scenechime::{apply, load_project, probe, replacement, status, timeline};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+mod mcp;
+
 #[derive(Serialize)]
 struct ReplacementResponse<'a> {
     ok: bool,
@@ -25,26 +27,36 @@ struct AppliedReplacementResponse {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "mcp" {
+        return match mcp::serve() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::from(1),
+        };
+    }
+    match run_args(&args) {
         Ok(result) => {
             println!("{result}");
             ExitCode::SUCCESS
         }
         Err(error) => {
+            let exit = match error.get("code").and_then(Value::as_str) {
+                Some("credits_exhausted" | "tts_auth_failed") => 3,
+                _ => 1,
+            };
             println!("{}", json!({ "ok": false, "error": error }));
-            ExitCode::from(1)
+            ExitCode::from(exit)
         }
     }
 }
 
-fn run() -> Result<String, Value> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-
-    match args.as_slice() {
+pub(crate) fn run_args(args: &[std::ffi::OsString]) -> Result<String, Value> {
+    match args {
         [command] if matches!(command.to_str(), Some("--help" | "-h" | "help")) => Ok(json!({
             "ok": true,
-            "commands": ["validate <project>", "plan <project>", "probe <audio-file>", "status <project> [--details]", "plan <project> --replace-song <song-id> <audio-file>", "replace-song <project> <song-id> <audio-file> --apply"],
-            "formats": ["yaml", "json"]
+            "commands": ["mcp", "validate <project>", "plan <project>", "probe <audio-file>", "status <project> [--details]", "plan <project> --replace-song <song-id> <audio-file>", "replace-song <project> <song-id> <audio-file> --apply"],
+            "formats": ["yaml", "json"],
+            "extra_commands": scenechime::extra::tools()
         }).to_string()),
         [command, path] if command == "probe" => {
             let duration_ms = probe::duration_ms(Path::new(path)).map_err(|error| json!(error))?;
@@ -106,6 +118,21 @@ fn run() -> Result<String, Value> {
                 })
             })
         }
+        [command, project_path, song_id, audio_path, flag]
+            if command == "replace-song" && flag == "--dry-run" =>
+        {
+            let args = vec!["plan".into(), project_path.clone(), "--replace-song".into(), song_id.clone(), audio_path.clone()];
+            run_args(&args)
+        }
+        [command, project, flag, first, second, rest @ ..] if command == "plan" && flag == "--compare-songs" => {
+            let mut input = vec!["compare-songs".into(),project.clone(),first.clone(),second.clone()];
+            input.extend_from_slice(rest);
+            run_args(&input)
+        }
+        [command, ..] if command.to_str().is_some_and(|name| scenechime::extra::tools().iter().any(|tool| tool["name"] == name)) => {
+            let args = args.iter().map(|arg| arg.to_str().map(str::to_owned).ok_or_else(invalid_arguments)).collect::<Result<Vec<_>, _>>()?;
+            Ok(scenechime::extra::run(&args)?.to_string())
+        }
         _ => Err(invalid_arguments()),
     }
 }
@@ -113,6 +140,6 @@ fn run() -> Result<String, Value> {
 fn invalid_arguments() -> Value {
     json!({
         "code": "invalid_arguments",
-        "message": "Usage: scenechime validate <project> | plan <project> [--replace-song <song-id> <audio-file>] | probe <audio-file> | status <project> [--details] | replace-song <project> <song-id> <audio-file> --apply"
+        "message": "Usage: scenechime validate <project> | plan <project> [--replace-song <song-id> <audio-file>] | plan <project> --compare-songs <a.wav> <b.wav> [--song <id>] | probe <audio-file> | status <project> [--details] | replace-song <project> <song-id> <audio-file> --apply"
     })
 }

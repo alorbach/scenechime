@@ -4,34 +4,532 @@
   "description": "Structural validation for a project. JSON Schema treats mathematically integral numbers like 1.0 as integers, but the Rust parser requires integer notation; validators can also lose precision for large integers. The engine additionally validates supported schema versions, unique cue IDs, reference existence, dependency cycles, anchor resolution and timing constraints. Zero-duration cues are permitted.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "episode_id", "cues"],
+  "required": [
+    "schema_version",
+    "episode_id",
+    "cues"
+  ],
   "properties": {
-    "schema_version": {"description": "Use integer notation; 1.0 is rejected by the parser even though JSON Schema accepts it.", "type": "integer", "minimum": 0, "maximum": 4294967295},
-    "episode_id": {"type": "string"},
-    "cues": {"type": "array", "items": {"$ref": "#/$defs/cue"}}
+    "schema_version": {
+      "description": "Use integer notation; 1.0 is rejected by the parser even though JSON Schema accepts it.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "episode_id": {
+      "type": "string"
+    },
+    "cues": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/cue"
+      }
+    },
+    "cast": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/cast_member"
+      }
+    },
+    "metadata": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/metadata"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "loudness": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/loudness"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "sfx_ceiling_db": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": -120,
+      "maximum": 0,
+      "default": -1.6
+    },
+    "variants": {
+      "$ref": "#/$defs/strings"
+    },
+    "render_profile": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "scenes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/scene"
+      }
+    },
+    "exceptions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/exception"
+      }
+    }
   },
   "$defs": {
-    "u64": {"description": "Use integer notation; 1.0 is rejected by the parser even though JSON Schema accepts it. Large values require exact integer handling.", "type": "integer", "minimum": 0, "maximum": 18446744073709551615},
-    "i64": {"description": "Use integer notation; 1.0 is rejected by the parser even though JSON Schema accepts it. Large values require exact integer handling.", "type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807},
+    "u64": {
+      "description": "Use integer notation; 1.0 is rejected by the parser even though JSON Schema accepts it. Large values require exact integer handling.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "i64": {
+      "description": "Use integer notation; 1.0 is rejected by the parser even though JSON Schema accepts it. Large values require exact integer handling.",
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807
+    },
+    "strings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "voice_settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stability": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "similarity": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "style": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "speed": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "cast_member": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "voice_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "look": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reference_image": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settings": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/voice_settings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tags": {
+          "$ref": "#/$defs/strings"
+        },
+        "child_voice": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "rules": {
+          "$ref": "#/$defs/strings"
+        },
+        "pronunciation": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "title_card": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lines",
+        "start_ms",
+        "end_ms"
+      ],
+      "properties": {
+        "lines": {
+          "$ref": "#/$defs/strings"
+        },
+        "start_ms": {
+          "$ref": "#/$defs/u64"
+        },
+        "end_ms": {
+          "$ref": "#/$defs/u64"
+        }
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "number": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "series": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title_card": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/title_card"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title_song": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cover": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "image_brief_markdown": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "loudness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lufs",
+        "true_peak"
+      ],
+      "properties": {
+        "lufs": {
+          "type": "number"
+        },
+        "true_peak": {
+          "type": "number"
+        }
+      }
+    },
+    "ducking": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "depth_db",
+        "hold_ms"
+      ],
+      "properties": {
+        "depth_db": {
+          "type": "number"
+        },
+        "hold_ms": {
+          "$ref": "#/$defs/u64"
+        }
+      }
+    },
+    "scene": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "at"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "at": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/anchor"
+            }
+          ]
+        },
+        "image": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "characters": {
+          "$ref": "#/$defs/strings"
+        },
+        "prompt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "exception": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "line_id",
+        "reason",
+        "approved_by"
+      ],
+      "properties": {
+        "line_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "approved_by": {
+          "type": "string"
+        },
+        "code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
     "cue": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "kind", "start", "duration_ms"],
+      "required": [
+        "id",
+        "kind",
+        "start",
+        "duration_ms"
+      ],
       "properties": {
-        "id": {"type": "string"},
-        "kind": {"enum": ["speech", "pause", "sfx", "music_bed", "song", "image", "subtitle"]},
-        "start": {"$ref": "#/$defs/anchor"},
-        "duration_ms": {"$ref": "#/$defs/u64"},
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "speech",
+            "pause",
+            "sfx",
+            "music_bed",
+            "song",
+            "image",
+            "subtitle"
+          ]
+        },
+        "start": {
+          "$ref": "#/$defs/anchor"
+        },
+        "duration_ms": {
+          "$ref": "#/$defs/u64"
+        },
         "word_marks_ms": {
           "type": "object",
           "description": "Word identifiers mapped to offsets in milliseconds from the cue start.",
-          "additionalProperties": {"$ref": "#/$defs/u64"},
+          "additionalProperties": {
+            "$ref": "#/$defs/u64"
+          },
           "default": {}
         },
-        "asset": {"type": ["string", "null"], "default": null},
-        "speaker": {"type": ["string", "null"], "default": null},
-        "text": {"type": ["string", "null"], "default": null},
-        "placeholder": {"type": "boolean", "default": false}
+        "asset": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "speaker": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "placeholder": {
+          "type": "boolean",
+          "default": false
+        },
+        "line_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scene": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "take": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text_hash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "purpose": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gain_db": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "fade_in_ms": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/u64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fade_out_ms": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/u64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "loop": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "bus": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "duck": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ducking"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "direction": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "anchor": {
@@ -39,20 +537,65 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["type", "at_ms"],
-          "properties": {"type": {"const": "absolute"}, "at_ms": {"$ref": "#/$defs/u64"}}
+          "required": [
+            "type",
+            "at_ms"
+          ],
+          "properties": {
+            "type": {
+              "const": "absolute"
+            },
+            "at_ms": {
+              "$ref": "#/$defs/u64"
+            }
+          }
         },
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["type", "cue"],
-          "properties": {"type": {"enum": ["cue_start", "cue_end"]}, "cue": {"type": "string"}, "offset_ms": {"$ref": "#/$defs/i64", "default": 0}}
+          "required": [
+            "type",
+            "cue"
+          ],
+          "properties": {
+            "type": {
+              "enum": [
+                "cue_start",
+                "cue_end"
+              ]
+            },
+            "cue": {
+              "type": "string"
+            },
+            "offset_ms": {
+              "$ref": "#/$defs/i64",
+              "default": 0
+            }
+          }
         },
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["type", "cue", "word"],
-          "properties": {"type": {"const": "word"}, "cue": {"type": "string"}, "word": {"type": "string"}, "offset_ms": {"$ref": "#/$defs/i64", "default": 0}}
+          "required": [
+            "type",
+            "cue",
+            "word"
+          ],
+          "properties": {
+            "type": {
+              "const": "word"
+            },
+            "cue": {
+              "type": "string"
+            },
+            "word": {
+              "type": "string"
+            },
+            "offset_ms": {
+              "$ref": "#/$defs/i64",
+              "default": 0
+            }
+          }
         }
       ]
     }

@@ -1,0 +1,25 @@
+# Quality checks and word times
+
+Use an existing transcript to run QA offline, or install Python and faster-whisper in the same environment that launches SceneChime. For model inference, pass the path to a local CTranslate2 model directory containing `model.bin`, `config.json` and `tokenizer.json`. A converted large-v2 model works with this interface. The subprocess runs offline, uses German for recognition, and leaves the provider diagnostics off stdout. CPU with int8 is the default. Use `--device cuda` for a compatible CUDA installation.
+
+```sh
+scenechime qa episode.yaml --dry-run --lines 001,002
+scenechime qa episode.yaml --transcripts recognized.json --details
+scenechime qa episode.yaml --model /models/whisper-large-v2 --device cuda --apply
+scenechime align episode.yaml 001 --words timed-words.json
+scenechime align episode.yaml 001 --words timed-words.json --apply
+```
+
+For a preview that includes the output target, use `--dry-run --output episode-qa-report.json`. Run with `--apply` to store the full report as `<episode-id>-qa-report.json` beside the project, or use `--output` to choose another local JSON path. Backup rules apply. QA returns compact issue codes and counts by default. Pass `--details` for hypotheses, word changes, and measurements. `passed` is false when a line fails or a supplied mix fails alignment. A completed check returns exit code 0 even when it finds issues.
+
+Offline transcript files contain a `lines` object keyed by cue ID or stable line ID. A value can be the recognized text or an object containing `text` and optional `words`. The latter contains entries such as `{"word":"Lauf","start":0.1,"end":0.3}`. Times are relative to the recording in seconds. Use `--second-transcripts` to supply a separate transcription pass for ambiguous lines. If the second pass matches after the first failed, QA reports disagreement for review.
+
+The comparison normalizes case, punctuation, and digit strings up to 999999 to spoken German numbers. `--min-similarity` accepts a threshold from 0 to 1 and defaults to 0.9. The decision uses the higher of word similarity and character similarity. The character score ignores word separators so differently split compounds can match, and falls back to word similarity for cues over 4096 characters. Discrepancies within the threshold still produce a warning. The detailed report includes both scores, raw word error rate, missing words, and added words.
+
+Use `--aliases aliases.json` for explicitly accepted transcript spellings, such as `{"lili":"lilly"}`. The mapping applies to complete words or phrases in the recognized text. A configured alias can make a match exact, while the raw word difference remains in the detailed report alongside the normalized word error rate and the alias replacement count. Child voice checks use the configured cast pronunciation substitutions. A transcript can reveal a different word choice, while a listening pass is still needed for pronunciation details such as Ch sounds.
+
+FFmpeg decodes audio locally for RMS, peak, duration, silence and high-frequency checks. The audio checks report warning candidates for hiss, clipping, noise and unusually long silence. These values are waveform heuristics that benefit from listening review. Add accepted deviations in `exceptions` with `line_id`, `reason`, `approved_by` and optionally a matching finding `code`. The full report preserves suppressed findings separately.
+
+To check the rendered mix, pass `--mix mix.mp3` together with `--mix-words mix-words.json` or a local model. The transcript format for this operation is an object containing `words`. QA compares words in the resolved speech and song intervals and records unresolved lines in `mix.ohne_alignment`. It can measure lyric coverage when a song cue supplies its lyrics as `text`.
+
+`align` produces word marks relative to a speech or song cue. It accepts `--words` in the same timed-word format or `--model` for offline transcription. The first occurrence uses the normalized word and later occurrences add `.2`, `.3` and so on. The command reports matched coverage before writing. With `--apply` it validates the proposed timeline and stores the marks with a backup. Listen to ambiguous matches before applying them.

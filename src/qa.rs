@@ -1,0 +1,1350 @@
+//! Local transcription, audio diagnostics, and cue word marks.
+use crate::{
+    ProjectFormat, backup,
+    model::{Cue, CueKind, Project},
+    timeline,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+const MAX_TRANSCRIPT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_TOKENS: usize = 2048;
+const WINDOW_SAMPLES: usize = 960;
+const SAMPLE_RATE: u64 = 48_000;
+const MUTE_DB: f64 = -55.0;
+
+fn error(code: &'static str, message: &'static str) -> Value {
+    json!({"code":code,"message":message})
+}
+
+fn usage() -> Value {
+    error(
+        "invalid_arguments",
+        "Use qa <project> or align <project> <cue>, with --transcripts/--words or --model.",
+    )
+}
+
+#[derive(Default)]
+struct Options {
+    values: BTreeMap<String, String>,
+    flags: BTreeSet<String>,
+}
+
+impl Options {
+    fn parse(args: &[String], values: &[&str], flags: &[&str]) -> Result<Self, Value> {
+        let mut options = Self::default();
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            if values.contains(&arg.as_str()) {
+                let value = iter
+                    .next()
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(usage)?;
+                if options.values.insert(arg.clone(), value.clone()).is_some() {
+                    return Err(usage());
+                }
+            } else if !flags.contains(&arg.as_str()) || !options.flags.insert(arg.clone()) {
+                return Err(usage());
+            }
+        }
+        if options.has("--apply") && options.has("--dry-run") {
+            return Err(usage());
+        }
+        if !matches!(options.get("--device"), None | Some("cpu" | "cuda")) {
+            return Err(usage());
+        }
+        Ok(options)
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(String::as_str)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.flags.contains(name)
+    }
+}
+
+fn local_syntax(path: &Path) -> bool {
+    let path = path.to_string_lossy().replace('\\', "/");
+    !path.starts_with("//")
+        || path.strip_prefix("//?/").is_some_and(|p| {
+            let b = p.as_bytes();
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
+        })
+}
+
+fn local(path: &Path, file: bool) -> Result<PathBuf, Value> {
+    let invalid = || {
+        error(
+            "qa_input_invalid",
+            "Expected an accessible local file or directory.",
+        )
+    };
+    if !local_syntax(path) {
+        return Err(invalid());
+    }
+    let resolved = fs::canonicalize(path).map_err(|_| invalid())?;
+    if !local_syntax(&resolved) || (file && !resolved.is_file()) || (!file && !resolved.is_dir()) {
+        return Err(invalid());
+    }
+    Ok(resolved)
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn asset(path: &Path, cue: &Cue) -> Result<PathBuf, Value> {
+    let relative = cue
+        .asset
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| error("qa_audio_missing", "The cue does not have a recorded take."))?;
+    local(&parent(path).join(relative), true)
+}
+
+fn project(path: &Path) -> Result<(ProjectFormat, Vec<u8>, Project), Value> {
+    let path = local(path, true)?;
+    let format = ProjectFormat::from_path(&path).map_err(|e| json!(e))?;
+    let original =
+        fs::read(&path).map_err(|_| error("project_read_failed", "Could not read the project."))?;
+    let original_text = std::str::from_utf8(&original)
+        .map_err(|_| error("project_parse_failed", "Project is not UTF-8."))?;
+    let parsed = format
+        .parse(original_text)
+        .map_err(|_| error("project_parse_failed", "Could not parse the project."))?;
+    timeline::resolve(&parsed).map_err(|e| json!(e))?;
+    Ok((format, original, parsed))
+}
+
+fn read_data(path: &Path) -> Result<Value, Value> {
+    let path = local(path, true)?;
+    let file = File::open(path)
+        .map_err(|_| error("qa_input_invalid", "Could not read transcript JSON."))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TRANSCRIPT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| error("qa_input_invalid", "Could not read transcript JSON."))?;
+    if bytes.len() as u64 > MAX_TRANSCRIPT_BYTES {
+        return Err(error("qa_input_invalid", "Transcript JSON exceeds 32 MiB."));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| error("qa_input_invalid", "Could not parse transcript JSON."))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct TimedWord {
+    word: String,
+    start: f64,
+    end: f64,
+}
+
+#[derive(Clone, Default, Deserialize)]
+struct Transcript {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    words: Vec<TimedWord>,
+}
+
+fn transcript(value: Value) -> Result<Transcript, Value> {
+    if let Some(text) = value.as_str() {
+        return Ok(Transcript {
+            text: text.to_owned(),
+            ..Transcript::default()
+        });
+    }
+    let mut transcript: Transcript = serde_json::from_value(value)
+        .map_err(|_| error("qa_input_invalid", "Invalid transcript record."))?;
+    let mut previous = 0.0;
+    for word in &transcript.words {
+        if !word.start.is_finite()
+            || !word.end.is_finite()
+            || word.start < previous
+            || word.end < word.start
+        {
+            return Err(error(
+                "qa_input_invalid",
+                "Transcript timestamps are invalid.",
+            ));
+        }
+        previous = word.start;
+    }
+    if transcript.text.is_empty() && !transcript.words.is_empty() {
+        transcript.text = transcript
+            .words
+            .iter()
+            .map(|w| w.word.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    Ok(transcript)
+}
+
+fn transcripts(value: Value) -> Result<BTreeMap<String, Transcript>, Value> {
+    value
+        .get("lines")
+        .unwrap_or(&value)
+        .as_object()
+        .ok_or_else(|| {
+            error(
+                "qa_input_invalid",
+                "Expected a lines object keyed by cue ID or line ID.",
+            )
+        })?
+        .iter()
+        .map(|(id, item)| Ok((id.clone(), transcript(item.clone())?)))
+        .collect()
+}
+
+const WHISPER: &str = r#"
+import json
+import sys
+from pathlib import Path
+from faster_whisper import WhisperModel
+
+job = json.load(sys.stdin)
+path = Path(job["model"])
+assert path.is_dir() and all((path / x).is_file() for x in ("model.bin", "config.json", "tokenizer.json"))
+model = WhisperModel(str(path), device=job["device"], compute_type="int8" if job["device"] == "cpu" else "float16", local_files_only=True)
+result = {}
+for key, audio in job["audio"].items():
+    text = []
+    words = []
+    with open(audio, "rb") as media:
+        segments, _ = model.transcribe(media, language="de", word_timestamps=True, condition_on_previous_text=False)
+        for segment in segments:
+            text.append(segment.text)
+            words.extend({"word": w.word, "start": w.start, "end": w.end} for w in segment.words or [])
+    result[key] = {"text": " ".join(text).strip(), "words": words}
+json.dump(result, sys.stdout, ensure_ascii=True)
+"#;
+
+fn whisper(
+    model: &str,
+    device: &str,
+    audio: &BTreeMap<String, PathBuf>,
+) -> Result<BTreeMap<String, Transcript>, Value> {
+    if audio.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let model = local(Path::new(model), false)?;
+    for file in ["model.bin", "config.json", "tokenizer.json"] {
+        local(&model.join(file), true)?;
+    }
+    let request = json!({"model":model,"device":device,"audio":audio}).to_string();
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let failed = || {
+        error(
+            "qa_whisper_failed",
+            "Local faster-whisper failed. Check Python, tokenizer, model and device.",
+        )
+    };
+    // File-backed stdout avoids deadlocking against stdin while passing a batch.
+    let mut stdout = tempfile::tempfile().map_err(|_| failed())?;
+    let mut child = Command::new(python)
+        .args(["-I", "-B", "-c", WHISPER])
+        .env("HF_HUB_OFFLINE", "1")
+        .env("TRANSFORMERS_OFFLINE", "1")
+        .env_remove("HF_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(stdout.try_clone().map_err(|_| failed())?))
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| failed())?;
+    let sent = child
+        .stdin
+        .take()
+        .ok_or_else(failed)
+        .and_then(|mut stdin| stdin.write_all(request.as_bytes()).map_err(|_| failed()));
+    let status = child.wait().map_err(|_| failed())?;
+    sent?;
+    if !status.success() {
+        return Err(failed());
+    }
+    use std::io::{Seek, SeekFrom};
+    stdout.seek(SeekFrom::Start(0)).map_err(|_| failed())?;
+    let mut result = Vec::new();
+    stdout
+        .take(MAX_TRANSCRIPT_BYTES + 1)
+        .read_to_end(&mut result)
+        .map_err(|_| failed())?;
+    if result.len() as u64 > MAX_TRANSCRIPT_BYTES {
+        return Err(failed());
+    }
+    transcripts(serde_json::from_slice(&result).map_err(|_| failed())?)
+}
+
+fn number(n: u32) -> String {
+    const SMALL: [&str; 20] = [
+        "null",
+        "eins",
+        "zwei",
+        "drei",
+        "vier",
+        "fünf",
+        "sechs",
+        "sieben",
+        "acht",
+        "neun",
+        "zehn",
+        "elf",
+        "zwölf",
+        "dreizehn",
+        "vierzehn",
+        "fünfzehn",
+        "sechzehn",
+        "siebzehn",
+        "achtzehn",
+        "neunzehn",
+    ];
+    const TENS: [&str; 10] = [
+        "", "", "zwanzig", "dreißig", "vierzig", "fünfzig", "sechzig", "siebzig", "achtzig",
+        "neunzig",
+    ];
+    if n < 20 {
+        return SMALL[n as usize].into();
+    }
+    if n < 100 {
+        let tens = TENS[(n / 10) as usize];
+        return match n % 10 {
+            0 => tens.into(),
+            1 => format!("einund{tens}"),
+            x => format!("{}und{tens}", SMALL[x as usize]),
+        };
+    }
+    let divisor = if n < 1000 { 100 } else { 1000 };
+    let compound = if divisor == 100 { "hundert" } else { "tausend" };
+    let prefix = if n / divisor == 1 {
+        "ein".into()
+    } else {
+        number(n / divisor)
+    };
+    let suffix = if n % divisor == 0 {
+        String::new()
+    } else {
+        number(n % divisor)
+    };
+    format!("{prefix}{compound}{suffix}")
+}
+
+fn tokens(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            part.parse::<u32>()
+                .ok()
+                .filter(|n| *n <= 999_999)
+                .map_or_else(|| part.to_owned(), number)
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct Comparison {
+    edits: usize,
+    missing: Vec<String>,
+    added: Vec<String>,
+    matches: Vec<(usize, usize)>,
+}
+
+fn compare(expected: &[String], heard: &[String]) -> Result<Comparison, Value> {
+    if expected.len() > MAX_TOKENS || heard.len() > MAX_TOKENS {
+        return Err(error(
+            "qa_comparison_too_long",
+            "A single cue has too many words to compare.",
+        ));
+    }
+    let columns = heard.len() + 1;
+    let mut grid = vec![0u16; (expected.len() + 1) * columns];
+    for (i, row) in grid.chunks_exact_mut(columns).enumerate() {
+        row[0] = i as u16;
+    }
+    for (j, cell) in grid[..columns].iter_mut().enumerate() {
+        *cell = j as u16;
+    }
+    for (i, expected_word) in expected.iter().enumerate() {
+        for (j, heard_word) in heard.iter().enumerate() {
+            let index = (i + 1) * columns + j + 1;
+            grid[index] = (grid[index - columns - 1] + u16::from(expected_word != heard_word))
+                .min(grid[index - columns] + 1)
+                .min(grid[index - 1] + 1);
+        }
+    }
+    let mut out = Comparison {
+        edits: usize::from(*grid.last().unwrap()),
+        ..Comparison::default()
+    };
+    let (mut i, mut j) = (expected.len(), heard.len());
+    while i != 0 || j != 0 {
+        let index = i * columns + j;
+        if i > 0 && j > 0 {
+            let equal = expected[i - 1] == heard[j - 1];
+            if grid[index] == grid[index - columns - 1] + u16::from(!equal) {
+                if equal {
+                    out.matches.push((i - 1, j - 1));
+                } else {
+                    out.missing.push(expected[i - 1].clone());
+                    out.added.push(heard[j - 1].clone());
+                }
+                i -= 1;
+                j -= 1;
+                continue;
+            }
+        }
+        if i > 0 && grid[index] == grid[index - columns] + 1 {
+            out.missing.push(expected[i - 1].clone());
+            i -= 1;
+        } else {
+            out.added.push(heard[j - 1].clone());
+            j -= 1;
+        }
+    }
+    out.missing.reverse();
+    out.added.reverse();
+    out.matches.reverse();
+    Ok(out)
+}
+
+fn similarity(expected: &[String], heard: &[String], cmp: &Comparison) -> f64 {
+    1.0 - cmp.edits as f64 / expected.len().max(heard.len()).max(1) as f64
+}
+
+/// An explicit, local list of accepted transcript variants. A replacement is
+/// applied to whole phrases once, with longer matches taking priority.
+#[derive(Default)]
+struct Aliases(Vec<(Vec<String>, Vec<String>)>);
+
+impl Aliases {
+    fn load(path: &Path) -> Result<Self, Value> {
+        let data = read_data(path)?;
+        let invalid = || {
+            error(
+                "qa_aliases_invalid",
+                "Aliases must be a JSON object mapping heard phrases to canonical phrases.",
+            )
+        };
+        let object = data.as_object().ok_or_else(invalid)?;
+        if object.len() > 512 {
+            return Err(invalid());
+        }
+        let mut pairs = BTreeMap::new();
+        for (from, to) in object {
+            let from = tokens(from);
+            let to = tokens(to.as_str().ok_or_else(invalid)?);
+            if from.is_empty() || to.is_empty() || from.len() > 16 || to.len() > 16 {
+                return Err(invalid());
+            }
+            if pairs.insert(from, to).is_some() {
+                return Err(invalid());
+            }
+        }
+        let mut pairs: Vec<_> = pairs.into_iter().collect();
+        pairs.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+        Ok(Self(pairs))
+    }
+
+    fn apply(&self, tokens: &[String]) -> (Vec<String>, usize) {
+        let mut out = Vec::new();
+        let mut count = 0;
+        let mut rest = tokens;
+        while !rest.is_empty() {
+            if let Some((from, to)) = self.0.iter().find(|(from, _)| rest.starts_with(from)) {
+                out.extend_from_slice(to);
+                count += usize::from(from != to);
+                rest = &rest[from.len()..];
+            } else {
+                out.push(rest[0].clone());
+                rest = &rest[1..];
+            }
+        }
+        (out, count)
+    }
+}
+
+fn character_similarity(expected: &[String], heard: &[String]) -> Option<f64> {
+    const MAX_CHARS: usize = 4096;
+    let chars = |words: &[String]| {
+        words
+            .iter()
+            .flat_map(|word| word.chars())
+            .take(MAX_CHARS + 1)
+            .collect::<Vec<_>>()
+    };
+    let expected = chars(expected);
+    let heard = chars(heard);
+    if expected.len() > MAX_CHARS || heard.len() > MAX_CHARS {
+        return None;
+    }
+    if expected == heard {
+        return Some(1.0);
+    }
+    let longest = expected.len().max(heard.len());
+    let prefix = expected
+        .iter()
+        .zip(&heard)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let expected = &expected[prefix..];
+    let heard = &heard[prefix..];
+    let suffix = expected
+        .iter()
+        .rev()
+        .zip(heard.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let expected = &expected[..expected.len() - suffix];
+    let heard = &heard[..heard.len() - suffix];
+    let mut row: Vec<_> = (0..=heard.len()).collect();
+    for (i, ch) in expected.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, other) in heard.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (diagonal + usize::from(ch != other))
+                .min(above + 1)
+                .min(row[j] + 1);
+            diagonal = above;
+        }
+    }
+    Some(1.0 - row[heard.len()] as f64 / longest as f64)
+}
+
+fn scores(expected: &[String], heard: &[String], cmp: &Comparison) -> (f64, Option<f64>, f64) {
+    let word = similarity(expected, heard, cmp);
+    let character = character_similarity(expected, heard);
+    (word, character, word.max(character.unwrap_or(0.0)))
+}
+
+fn contains(tokens: &[String], phrase: &[String]) -> bool {
+    !phrase.is_empty() && tokens.windows(phrase.len()).any(|part| part == phrase)
+}
+
+#[derive(Default)]
+struct Signal {
+    total: u64,
+    energy: f64,
+    peak: f64,
+    clipped: u64,
+    high_windows: u64,
+    voiced_windows: u64,
+    silence: u64,
+    leading: u64,
+    longest: u64,
+    noise_windows: u64,
+    quiet_windows: u64,
+    noise_run: u64,
+    longest_noise_run: u64,
+    last_window_db: f64,
+    previous: f64,
+    high_pass: f64,
+}
+
+fn db(power: f64) -> f64 {
+    10.0 * power.max(1e-12).log10()
+}
+
+impl Signal {
+    fn window(&mut self, data: &[u8]) {
+        let mut energy = 0.0;
+        let mut high_energy = 0.0;
+        let samples = (data.len() / 4) as u64;
+        for bytes in data.chunks_exact(4) {
+            let value = f64::from(f32::from_le_bytes(bytes.try_into().unwrap()));
+            if !value.is_finite() {
+                continue;
+            }
+            energy += value * value;
+            self.peak = self.peak.max(value.abs());
+            self.clipped += u64::from(value.abs() >= 0.9995);
+            // A one-pole high-pass estimate for annotating suspect sibilance.
+            self.high_pass = 0.55 * (self.high_pass + value - self.previous);
+            self.previous = value;
+            high_energy += self.high_pass * self.high_pass;
+        }
+        let level = db(energy / samples.max(1) as f64);
+        if level < MUTE_DB {
+            self.silence += samples;
+            if self.voiced_windows == 0 {
+                self.leading += samples;
+            }
+            self.longest = self.longest.max(self.silence);
+        } else {
+            self.voiced_windows += 1;
+            self.silence = 0;
+            if level > -30.0 && high_energy > 0.42 * energy {
+                self.high_windows += 1;
+            }
+        }
+        if level < -32.0 {
+            self.quiet_windows += 1;
+        }
+        if (-49.0..-32.0).contains(&level) {
+            self.noise_windows += 1;
+            self.noise_run = if (self.last_window_db - level).abs() <= 4.0 {
+                self.noise_run + samples
+            } else {
+                samples
+            };
+            self.longest_noise_run = self.longest_noise_run.max(self.noise_run);
+        } else {
+            self.noise_run = 0;
+        }
+        self.last_window_db = level;
+        self.total += samples;
+        self.energy += energy;
+    }
+
+    fn duration_ms(&self) -> u64 {
+        ms(self.total)
+    }
+
+    fn rms(&self) -> f64 {
+        db(self.energy / self.total.max(1) as f64)
+    }
+
+    fn values(&self) -> Value {
+        json!({
+            "duration_ms":self.duration_ms(), "rms_dbfs":self.rms(),
+            "peak_dbfs":db(self.peak*self.peak), "possible_clipped_samples":self.clipped,
+            "leading_silence_ms":ms(self.leading), "trailing_silence_ms":ms(self.silence),
+            "longest_silence_ms":ms(self.longest), "high_frequency_windows":self.high_windows,
+            "quiet_windows_with_noise":self.noise_windows,
+            "longest_possible_noise_ms":ms(self.longest_noise_run),
+        })
+    }
+
+    fn findings(&self, declared: u64) -> Vec<(&'static str, &'static str)> {
+        let mut findings = Vec::new();
+        if self.voiced_windows == 0 {
+            return vec![("silence", "fail")];
+        }
+        if self.clipped >= 3 {
+            findings.push(("possible_clipping", "warn"));
+        }
+        if self.high_windows >= 3 && self.high_windows * 8 >= self.voiced_windows {
+            findings.push(("possible_hiss", "warn"));
+        }
+        if self.noise_windows >= 25
+            && ms(self.longest_noise_run) >= 320
+            && self.noise_windows * 3 >= self.quiet_windows * 2
+        {
+            findings.push(("possible_noise", "warn"));
+        }
+        if ms(self.leading) >= 500 || ms(self.silence) >= 950 || ms(self.longest) >= 1500 {
+            findings.push(("unusual_silence", "warn"));
+        }
+        if declared != 0 && self.duration_ms().abs_diff(declared) >= (declared / 5).max(400) {
+            findings.push(("duration_outlier", "warn"));
+        }
+        findings
+    }
+}
+
+fn ms(samples: u64) -> u64 {
+    (samples.saturating_mul(1000) + SAMPLE_RATE / 2) / SAMPLE_RATE
+}
+
+fn read_signal(path: &Path) -> Result<Signal, Value> {
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+        ])
+        .arg(path)
+        .args([
+            "-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar", "48000", "-f", "f32le",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| {
+            error(
+                "qa_ffmpeg_unavailable",
+                "FFmpeg is required for audio diagnostics.",
+            )
+        })?;
+    let failed = || error("qa_audio_invalid", "Could not decode the recording.");
+    let mut reader = BufReader::new(child.stdout.take().ok_or_else(failed)?);
+    let mut signal = Signal::default();
+    let mut buffer = [0; WINDOW_SAMPLES * 4];
+    loop {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match reader.read(&mut buffer[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(failed());
+                }
+            }
+        }
+        if filled % 4 != 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(failed());
+        }
+        if filled != 0 {
+            signal.window(&buffer[..filled]);
+        }
+        if filled < buffer.len() {
+            break;
+        }
+    }
+    let status = child.wait().map_err(|_| failed())?;
+    if !status.success() || signal.total == 0 {
+        return Err(failed());
+    }
+    Ok(signal)
+}
+
+fn line_id(cue: &Cue) -> &str {
+    cue.line_id.as_deref().unwrap_or(&cue.id)
+}
+
+fn known_exception(project: &Project, cue: &Cue, code: &str) -> bool {
+    project.exceptions.iter().any(|entry| {
+        (entry.line_id == line_id(cue) || entry.line_id == cue.id)
+            && !entry.reason.trim().is_empty()
+            && !entry.approved_by.trim().is_empty()
+            && entry.code.as_deref().is_none_or(|value| value == code)
+    })
+}
+
+struct Line<'a> {
+    cue: &'a Cue,
+    audio: Option<PathBuf>,
+    signal: Option<Signal>,
+    hypothesis: Option<Transcript>,
+    similarity: Option<f64>,
+    word_score: Option<f64>,
+    char_score: Option<f64>,
+    wer: Option<f64>,
+    normalized_wer: Option<f64>,
+    alias_count: usize,
+    missing: Vec<String>,
+    added: Vec<String>,
+    findings: BTreeMap<&'static str, &'static str>,
+}
+
+impl<'a> Line<'a> {
+    fn new(cue: &'a Cue, audio: Option<PathBuf>) -> Self {
+        Self {
+            cue,
+            audio,
+            signal: None,
+            hypothesis: None,
+            similarity: None,
+            word_score: None,
+            char_score: None,
+            wer: None,
+            normalized_wer: None,
+            alias_count: 0,
+            missing: Vec::new(),
+            added: Vec::new(),
+            findings: BTreeMap::new(),
+        }
+    }
+
+    fn inspect(&mut self, project: &Project, minimum: f64, aliases: &Aliases) -> Result<(), Value> {
+        if let Some(path) = self.audio.as_deref() {
+            match read_signal(path) {
+                Ok(signal) => {
+                    self.findings.extend(signal.findings(self.cue.duration_ms));
+                    self.signal = Some(signal);
+                }
+                Err(failure) if failure["code"] == "qa_ffmpeg_unavailable" => return Err(failure),
+                Err(_) => {
+                    self.findings.insert("audio_invalid", "fail");
+                }
+            }
+        } else {
+            self.findings.insert("audio_missing", "fail");
+        }
+
+        let Some(expected) = self
+            .cue
+            .text
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        else {
+            self.findings.insert("script_text_missing", "fail");
+            return Ok(());
+        };
+        let Some(found) = &self.hypothesis else {
+            self.findings.insert("transcript_missing", "fail");
+            return Ok(());
+        };
+
+        let expected = tokens(expected);
+        if expected.is_empty() {
+            self.findings.insert("script_text_missing", "fail");
+            return Ok(());
+        }
+        let raw_heard = tokens(&found.text);
+        let raw = compare(&expected, &raw_heard)?;
+        let (heard, alias_count) = aliases.apply(&raw_heard);
+        let cmp = compare(&expected, &heard)?;
+        let (word_score, char_score, score) = scores(&expected, &heard, &cmp);
+        self.similarity = Some(score);
+        self.word_score = Some(word_score);
+        self.char_score = char_score;
+        self.wer = Some(raw.edits as f64 / expected.len() as f64);
+        self.normalized_wer = Some(cmp.edits as f64 / expected.len() as f64);
+        self.alias_count = alias_count;
+        if score < minimum || heard.is_empty() {
+            self.findings.insert("transcript_mismatch", "fail");
+        } else if cmp.edits != 0 {
+            self.findings.insert("transcript_variation", "warn");
+        }
+        if heard.len() >= 2
+            && heard.len() < expected.len()
+            && expected.starts_with(&heard)
+            && self.signal.as_ref().is_some_and(|signal| {
+                signal.last_window_db > -30.0
+                    && found.words.last().is_some_and(|word| {
+                        (word.end * 1000.0 - signal.duration_ms() as f64).abs() <= 100.0
+                    })
+            })
+        {
+            self.findings.insert("possible_cutoff", "warn");
+        }
+        if let Some(actor) = self
+            .cue
+            .speaker
+            .as_deref()
+            .and_then(|speaker| project.cast.get(speaker))
+        {
+            if actor.child_voice == Some(true)
+                && actor.pronunciation.iter().any(|(word, accepted)| {
+                    contains(&expected, &tokens(word)) && !contains(&heard, &tokens(accepted))
+                })
+            {
+                self.findings.insert("child_pronunciation", "warn");
+            }
+        }
+        self.missing = raw.missing;
+        self.added = raw.added;
+        Ok(())
+    }
+
+    fn report(self, project: &Project) -> Value {
+        let (accepted, active): (Vec<_>, Vec<_>) = self
+            .findings
+            .iter()
+            .partition(|(code, _)| known_exception(project, self.cue, code));
+        let findings = |items: &[(&&str, &&str)]| -> Vec<Value> {
+            items
+                .iter()
+                .map(|(code, severity)| json!({"code":code,"severity":severity}))
+                .collect()
+        };
+        let state = if active.iter().any(|(_, severity)| **severity == "fail") {
+            "fail"
+        } else if active.is_empty() {
+            "ok"
+        } else {
+            "warn"
+        };
+        json!({
+            "cue_id":self.cue.id, "line_id":line_id(self.cue), "state":state,
+            "speaker":self.cue.speaker, "hypothesis":self.hypothesis.map(|h|h.text),
+            "similarity":self.similarity, "word_similarity":self.word_score,
+            "character_similarity":self.char_score, "word_error_rate":self.wer,
+            "normalized_word_error_rate":self.normalized_wer, "alias_replacements":self.alias_count,
+            "missing_words":self.missing, "additional_words":self.added,
+            "audio":self.signal.map(|signal| signal.values()),
+            "findings":findings(&active), "accepted_exceptions":findings(&accepted),
+            "retake_suggested":state=="fail",
+        })
+    }
+}
+
+fn add_loudness_findings(lines: &mut [Line<'_>]) {
+    let mut levels: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    for line in lines.iter() {
+        if let (Some(speaker), Some(signal)) = (line.cue.speaker.as_deref(), line.signal.as_ref()) {
+            if signal.voiced_windows > 0 {
+                levels.entry(speaker).or_default().push(signal.rms());
+            }
+        }
+    }
+    for values in levels.values_mut() {
+        values.sort_by(f64::total_cmp);
+    }
+    for line in lines {
+        if let Some((values, signal)) = line
+            .cue
+            .speaker
+            .as_deref()
+            .and_then(|speaker| levels.get(speaker))
+            .zip(line.signal.as_ref())
+        {
+            if values.len() >= 3
+                && signal.voiced_windows > 0
+                && (signal.rms() - values[values.len() / 2]).abs() > 8.0
+            {
+                line.findings.insert("loudness_outlier", "warn");
+            }
+        }
+    }
+}
+
+fn selected_lines<'a>(project: &'a Project, filter: Option<&str>) -> Result<Vec<&'a Cue>, Value> {
+    let ids: BTreeSet<_> = filter.map_or_else(BTreeSet::new, |value| value.split(',').collect());
+    let lines: Vec<_> = project
+        .cues
+        .iter()
+        .filter(|cue| {
+            cue.kind == CueKind::Speech
+                && (ids.is_empty() || ids.contains(line_id(cue)) || ids.contains(cue.id.as_str()))
+        })
+        .collect();
+    if lines.is_empty()
+        || ids
+            .iter()
+            .any(|id| !lines.iter().any(|cue| line_id(cue) == *id || cue.id == *id))
+    {
+        return Err(error(
+            "qa_lines_missing",
+            "One or more requested speech cues are absent.",
+        ));
+    }
+    Ok(lines)
+}
+
+fn mix_check(
+    project: &Project,
+    mix: &Transcript,
+    minimum: f64,
+    aliases: &Aliases,
+) -> Result<Value, Value> {
+    if mix.words.is_empty() {
+        return Err(error(
+            "qa_input_invalid",
+            "Mix verification requires recognized words with timestamps.",
+        ));
+    }
+    let timeline = timeline::resolve(project).map_err(|e| json!(e))?;
+    let times: BTreeMap<_, _> = timeline
+        .cues
+        .iter()
+        .map(|cue| (cue.id.as_str(), cue))
+        .collect();
+    let mut unaligned = Vec::new();
+    let mut songs = Vec::new();
+    let mut title_match = None;
+    for cue in &project.cues {
+        if !matches!(cue.kind, CueKind::Speech | CueKind::Song) {
+            continue;
+        }
+        let text = cue.text.as_deref().map(tokens).unwrap_or_default();
+        if text.is_empty() {
+            if cue.kind == CueKind::Song {
+                songs.push(json!({"cue_id":cue.id,"state":"missing_lyrics"}));
+            } else {
+                unaligned.push(json!({"line_id":line_id(cue),"reason":"script_text_missing"}));
+            }
+            continue;
+        }
+        let timing = times[cue.id.as_str()];
+        let start = timing.start_ms.saturating_sub(180) as f64 / 1000.0;
+        let end = timing.end_ms.saturating_add(180) as f64 / 1000.0;
+        let heard: Vec<_> = mix
+            .words
+            .iter()
+            .filter(|word| {
+                let center = word.start + (word.end - word.start) / 2.0;
+                (start..=end).contains(&center)
+            })
+            .flat_map(|word| tokens(&word.word))
+            .collect();
+        let (heard, _) = aliases.apply(&heard);
+        let cmp = compare(&text, &heard)?;
+        let (_, _, score) = scores(&text, &heard, &cmp);
+        if cue.kind == CueKind::Song {
+            let matched = cmp.matches.len() as f64 / text.len() as f64;
+            songs.push(json!({"cue_id":cue.id,"matched_fraction":matched}));
+            if cue.purpose.as_deref() == Some("title_excerpt")
+                || project
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.title_song.as_deref())
+                    == Some(cue.id.as_str())
+            {
+                title_match = Some(matched);
+            }
+        } else if score < minimum && !known_exception(project, cue, "mix_alignment") {
+            unaligned
+                .push(json!({"line_id":line_id(cue),"similarity":score,"reason":"mix_alignment"}));
+        }
+    }
+    Ok(json!({
+        "passed":unaligned.is_empty(),
+        "ohne_alignment":unaligned,
+        "songs":songs,
+        "titellied_lyrics_matched":title_match,
+    }))
+}
+
+fn output_path(path: &Path) -> Result<PathBuf, Value> {
+    let invalid = || {
+        error(
+            "qa_output_invalid",
+            "QA reports require a local .json target.",
+        )
+    };
+    if !local_syntax(path) || path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+        return Err(invalid());
+    }
+    let root = local(parent(path), false)?;
+    Ok(root.join(path.file_name().ok_or_else(invalid)?))
+}
+
+fn qa(args: &[String]) -> Result<Value, Value> {
+    let (path, rest) = args.split_first().ok_or_else(usage)?;
+    let path = Path::new(path);
+    let options = Options::parse(
+        rest,
+        &[
+            "--lines",
+            "--transcripts",
+            "--model",
+            "--device",
+            "--min-similarity",
+            "--output",
+            "--mix",
+            "--mix-words",
+            "--second-transcripts",
+            "--aliases",
+        ],
+        &["--details", "--apply", "--dry-run"],
+    )?;
+    let minimum = options
+        .get("--min-similarity")
+        .unwrap_or("0.9")
+        .parse::<f64>()
+        .ok()
+        .filter(|n| (0.0..=1.0).contains(n))
+        .ok_or_else(usage)?;
+    let (_, _, project) = project(path)?;
+    let requested = selected_lines(&project, options.get("--lines"))?;
+    let fixture = options.get("--transcripts");
+    let model = options.get("--model");
+    if fixture.is_some() && model.is_some() {
+        return Err(usage());
+    }
+    if options.get("--mix-words").is_some() && options.get("--mix").is_none() {
+        return Err(usage());
+    }
+    if options.has("--apply")
+        && options.get("--output").is_none()
+        && (project.episode_id.is_empty()
+            || !project
+                .episode_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    {
+        return Err(error(
+            "qa_output_invalid",
+            "Supply --output for this episode ID.",
+        ));
+    }
+    let target = options.get("--output").map(PathBuf::from).or_else(|| {
+        options
+            .has("--apply")
+            .then(|| parent(path).join(format!("{}-qa-report.json", project.episode_id)))
+    });
+    let target = target.as_deref().map(output_path).transpose()?;
+    if options.has("--dry-run") {
+        return Ok(
+            json!({"ok":true,"dry_run":true,"episode_id":project.episode_id,
+            "speech_cues":requested.len(),"would_check_mix":options.get("--mix").is_some(),
+            "would_write":target,"transcription":if model.is_some(){"faster-whisper"}else{"offline_json"}}),
+        );
+    }
+    if fixture.is_none() && model.is_none() {
+        return Err(error(
+            "qa_transcription_source_required",
+            "Supply --transcripts or --model.",
+        ));
+    }
+
+    let aliases = options
+        .get("--aliases")
+        .map(|path| Aliases::load(Path::new(path)))
+        .transpose()?
+        .unwrap_or_default();
+    let mut lines: Vec<_> = requested
+        .iter()
+        .map(|cue| {
+            let path = (!cue.placeholder).then(|| asset(path, cue).ok()).flatten();
+            Line::new(cue, path)
+        })
+        .collect();
+    let mix_audio = options
+        .get("--mix")
+        .map(|value| local(Path::new(value), true))
+        .transpose()?;
+    let mut audio: BTreeMap<_, _> = lines
+        .iter()
+        .filter_map(|line| {
+            line.audio
+                .as_ref()
+                .map(|path| (line.cue.id.clone(), path.clone()))
+        })
+        .collect();
+    let mix_key = (0..)
+        .map(|i| format!("__scenechime_mix_{i}"))
+        .find(|key| !audio.contains_key(key))
+        .unwrap();
+    if let Some(path) = mix_audio
+        .as_ref()
+        .filter(|_| options.get("--mix-words").is_none())
+    {
+        if model.is_none() {
+            return Err(error(
+                "qa_transcription_source_required",
+                "Supply --mix-words or a local model for the mix.",
+            ));
+        }
+        audio.insert(mix_key.clone(), path.clone());
+    }
+    let mut primary = if let Some(path) = fixture {
+        transcripts(read_data(Path::new(path))?)?
+    } else {
+        whisper(
+            model.unwrap(),
+            options.get("--device").unwrap_or("cpu"),
+            &audio,
+        )?
+    };
+    let mixed = if mix_audio.is_some() {
+        let text = if let Some(words) = options.get("--mix-words") {
+            transcript(read_data(Path::new(words))?)?
+        } else {
+            primary
+                .remove(&mix_key)
+                .ok_or_else(|| error("qa_whisper_failed", "Mix transcript was not returned."))?
+        };
+        Some(mix_check(&project, &text, minimum, &aliases)?)
+    } else {
+        None
+    };
+    let second = options
+        .get("--second-transcripts")
+        .map(|path| transcripts(read_data(Path::new(path))?))
+        .transpose()?
+        .unwrap_or_default();
+    for line in &mut lines {
+        let candidate = |data: &BTreeMap<String, Transcript>| {
+            data.get(&line.cue.id)
+                .or_else(|| data.get(line_id(line.cue)))
+                .cloned()
+        };
+        line.hypothesis = candidate(&primary);
+        line.inspect(&project, minimum, &aliases)?;
+        if line.findings.contains_key("transcript_mismatch") {
+            if let Some(alternate) = candidate(&second) {
+                let expected = tokens(line.cue.text.as_deref().unwrap_or_default());
+                let (heard, _) = aliases.apply(&tokens(&alternate.text));
+                let cmp = compare(&expected, &heard)?;
+                if !heard.is_empty() && scores(&expected, &heard, &cmp).2 >= minimum {
+                    line.findings.remove("transcript_mismatch");
+                    line.findings.insert("transcription_disagreement", "warn");
+                }
+            }
+        }
+    }
+    add_loudness_findings(&mut lines);
+    let protected: BTreeSet<_> = lines
+        .iter()
+        .filter_map(|line| line.audio.clone())
+        .chain(mix_audio)
+        .chain(std::iter::once(local(path, true)?))
+        .chain(
+            [
+                "--transcripts",
+                "--mix-words",
+                "--second-transcripts",
+                "--aliases",
+            ]
+            .iter()
+            .filter_map(|name| {
+                options
+                    .get(name)
+                    .and_then(|value| local(Path::new(value), true).ok())
+            }),
+        )
+        .collect();
+    let reports: Vec<_> = lines
+        .into_iter()
+        .map(|line| line.report(&project))
+        .collect();
+    let count = |state: &str| reports.iter().filter(|line| line["state"] == state).count();
+    let passed = count("fail") == 0 && mixed.as_ref().is_none_or(|value| value["passed"] == true);
+    let counts =
+        json!({"total":reports.len(),"ok":count("ok"),"warn":count("warn"),"fail":count("fail")});
+    let mut full = json!({"schema_version":1,"episode_id":project.episode_id,
+        "passed":passed,"counts":counts,"lines":reports,"mix":mixed});
+    let written = if let Some(target) = target {
+        if protected.contains(&target)
+            || fs::canonicalize(&target).is_ok_and(|path| protected.contains(&path))
+        {
+            return Err(error(
+                "qa_output_invalid",
+                "QA report target overlaps an input.",
+            ));
+        }
+        let bytes = serde_json::to_vec_pretty(&full)
+            .map_err(|_| error("serialization_failed", "Could not serialize QA report."))?;
+        let write = backup::write(&target, &bytes, false)?;
+        json!({"path":target,"write":write})
+    } else {
+        Value::Null
+    };
+    if options.has("--details") {
+        full["ok"] = json!(true);
+        full["report"] = written;
+        return Ok(full);
+    }
+    let issues: Vec<_> = reports
+        .iter()
+        .filter(|line| line["state"] != "ok")
+        .collect();
+    let findings: Vec<_> = issues.iter().take(5).map(|line| json!({
+        "line_id":line["line_id"],"state":line["state"],"codes":line["findings"].as_array().unwrap().iter().map(|value| &value["code"]).collect::<Vec<_>>(),
+    })).collect();
+    Ok(
+        json!({"ok":true,"episode_id":project.episode_id,"passed":passed,"counts":counts,
+        "findings":findings,"truncated":issues.len()>5,"report":written,
+        "mix_passed":mixed.as_ref().map(|m| &m["passed"])}),
+    )
+}
+
+fn align(args: &[String]) -> Result<Value, Value> {
+    let [path, id, rest @ ..] = args else {
+        return Err(usage());
+    };
+    let path = Path::new(path);
+    let options = Options::parse(
+        rest,
+        &["--words", "--model", "--device"],
+        &["--apply", "--dry-run"],
+    )?;
+    let (format, original, mut project) = project(path)?;
+    let cue = project
+        .cues
+        .iter_mut()
+        .find(|cue| cue.id == *id || line_id(cue) == id)
+        .ok_or_else(|| error("qa_lines_missing", "The requested cue is absent."))?;
+    if !matches!(cue.kind, CueKind::Speech | CueKind::Song) {
+        return Err(error(
+            "qa_alignment_kind",
+            "Speech and song cues have word marks.",
+        ));
+    }
+    let expected = cue
+        .text
+        .as_deref()
+        .map(tokens)
+        .filter(|words| !words.is_empty())
+        .ok_or_else(|| {
+            error(
+                "qa_alignment_text_missing",
+                "Word marks require scripted text.",
+            )
+        })?;
+    let data = match (options.get("--words"), options.get("--model")) {
+        (Some(file), None) => transcript(read_data(Path::new(file))?)?,
+        (None, Some(model)) => {
+            let inputs = BTreeMap::from([(cue.id.clone(), asset(path, cue)?)]);
+            whisper(model, options.get("--device").unwrap_or("cpu"), &inputs)?
+                .remove(&cue.id)
+                .ok_or_else(|| error("qa_whisper_failed", "A transcript was not returned."))?
+        }
+        _ => return Err(usage()),
+    };
+    let recognized: Vec<_> = data
+        .words
+        .iter()
+        .flat_map(|word| {
+            tokens(&word.word)
+                .into_iter()
+                .map(move |token| (token, word.start))
+        })
+        .collect();
+    let heard: Vec<_> = recognized.iter().map(|(token, _)| token.clone()).collect();
+    let cmp = compare(&expected, &heard)?;
+    let mut occurrences = BTreeMap::new();
+    let keys: Vec<_> = expected
+        .iter()
+        .map(|token| {
+            let count = occurrences.entry(token).or_insert(0_u32);
+            *count += 1;
+            if *count == 1 {
+                token.clone()
+            } else {
+                format!("{token}.{count}")
+            }
+        })
+        .collect();
+    let mut marks = BTreeMap::new();
+    for (i, j) in cmp.matches {
+        let offset = (recognized[j].1 * 1000.0).round() as u64;
+        if offset <= cue.duration_ms {
+            marks.insert(keys[i].clone(), offset);
+        }
+    }
+    if marks.is_empty() {
+        return Err(error(
+            "qa_alignment_no_match",
+            "No scripted words match timed, in-cue words.",
+        ));
+    }
+    let result = if options.has("--apply") {
+        cue.word_marks_ms = marks.clone();
+        timeline::resolve(&project).map_err(|e| json!(e))?;
+        let bytes = match format {
+            ProjectFormat::Json => serde_json::to_vec_pretty(&project).ok(),
+            ProjectFormat::Yaml => serde_yaml_ng::to_string(&project)
+                .ok()
+                .map(String::into_bytes),
+        }
+        .ok_or_else(|| error("serialization_failed", "Could not serialize project."))?;
+        backup::write_if_current(path, &original, &bytes, false)?
+    } else {
+        Value::Null
+    };
+    Ok(
+        json!({"ok":true,"cue_id":id,"word_marks_ms":marks,"matched_words":marks.len(),
+        "matched_fraction":marks.len() as f64 / expected.len() as f64,"write":result}),
+    )
+}
+
+pub fn run(args: &[String]) -> Result<Value, Value> {
+    match args.first().map(String::as_str) {
+        Some("qa") => qa(&args[1..]),
+        Some("align") => align(&args[1..]),
+        _ => Err(usage()),
+    }
+}

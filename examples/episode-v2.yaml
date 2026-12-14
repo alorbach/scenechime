@@ -1,0 +1,49 @@
+schema_version: 2
+episode_id: winter-17
+metadata:
+  title: Die Nacht am Fenster
+  number: 17
+  series: Wintergeschichten
+  title_card: {lines: [Die Nacht, am Fenster], start_ms: 600, end_ms: 9500}
+  title_song: theme.wav
+  cover: cover.png
+cast:
+  Ronja:
+    provider: elevenlabs
+    voice_id: example-voice-id
+    model: eleven_v3
+    tags: [calm, natural storytelling]
+    settings: {stability: 0.4, similarity: 0.8, style: 0.0, speed: 1.0}
+    child_voice: true
+    look: dark hair and blue coat
+    size: child
+    rules: [no text]
+    pronunciation: {manchmal: Ab und zu}
+loudness: {lufs: -16, true_peak: -1.5}
+variants: [mit-musik, ohne-musik]
+render_profile: spotify
+exceptions:
+  - {line_id: 'line:017', reason: approved pronunciation, approved_by: editor}
+cues:
+  - id: song
+    kind: song
+    start: {type: absolute, at_ms: 1000}
+    duration_ms: 3000
+    placeholder: true
+  - id: speech.017
+    kind: speech
+    line_id: 'line:017'
+    scene: closing
+    start: {type: cue_end, cue: song}
+    duration_ms: 1000
+    speaker: Ronja
+    text: Wir sind angekommen.
+    direction: leise
+    source: recorded
+    take: take-01
+    gain_db: -1.0
+    bus: voice
+scenes:
+  - {id: opening, at: start, image: images/opening.png}
+  - {id: song-image, at: song+2, image: images/song.png}
+  - {id: closing, at: 'line:017', image: images/closing.png, characters: [Ronja], prompt: Der ruhige Wald}

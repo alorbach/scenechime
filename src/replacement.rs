@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use crate::model::{Anchor, CueKind, Project};
+use crate::model::{Anchor, CueKind, Project, SceneAnchor};
 use crate::timeline::{TimelineError, resolve};
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,6 +103,20 @@ pub fn plan_replacement(
             }
         }
     }
+    for scene in &project.scenes {
+        if let SceneAnchor::Full(Anchor::Word { cue, word, .. }) = &scene.at {
+            if cue == song_id {
+                let mut err = error(
+                    "replacement_word_marks_required",
+                    "Scene depends on a word mark of the replaced song; fresh word marks are required",
+                    &scene.id,
+                );
+                err.reference = Some(song_id.to_owned());
+                err.word = Some(word.clone());
+                return Err(err);
+            }
+        }
+    }
 
     let mut updated = project.clone();
     let replacement = updated.cues.iter_mut().find(|c| c.id == song_id).unwrap();
@@ -113,7 +127,7 @@ pub fn plan_replacement(
     let new_by_id: HashMap<_, _> = new.cues.iter().map(|c| (c.id.as_str(), c)).collect();
     let old_song = old_by_id[song_id];
     let new_song = new_by_id[song_id];
-    let shifted = project
+    let mut shifted: Vec<ShiftedCue> = project
         .cues
         .iter()
         .filter_map(|cue| {
@@ -130,6 +144,19 @@ pub fn plan_replacement(
             })
         })
         .collect();
+    for (before, after) in old.scenes.iter().zip(&new.scenes) {
+        if before.start_ms != after.start_ms {
+            shifted.push(ShiftedCue {
+                id: before.id.clone(),
+                kind: CueKind::Image,
+                old_start_ms: before.start_ms,
+                old_end_ms: before.start_ms,
+                new_start_ms: after.start_ms,
+                new_end_ms: after.start_ms,
+                delta_ms: i128::from(after.start_ms) - i128::from(before.start_ms),
+            });
+        }
+    }
 
     Ok(ReplacementPlan {
         song_id: song_id.to_owned(),
@@ -165,6 +192,7 @@ mod tests {
             speaker: None,
             text: None,
             placeholder: false,
+            ..Cue::default()
         }
     }
 
@@ -199,6 +227,7 @@ mod tests {
                     100,
                 ),
             ],
+            ..Project::default()
         }
     }
 

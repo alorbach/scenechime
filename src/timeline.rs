@@ -5,7 +5,7 @@ use std::fmt;
 
 use serde::Serialize;
 
-use crate::model::{Anchor, CueKind, Project};
+use crate::model::{Anchor, Cue, CueKind, Project, SceneAnchor};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Timeline {
@@ -15,6 +15,14 @@ pub struct Timeline {
     /// End of the last non-visual cue.
     pub audio_duration_ms: u64,
     pub cues: Vec<ResolvedCue>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scenes: Vec<ResolvedScene>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedScene {
+    pub id: String,
+    pub start_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,11 +71,171 @@ fn error(
 
 /// Resolve forward and backward references without recursive traversal.
 pub fn resolve(project: &Project) -> Result<Timeline, TimelineError> {
-    if project.schema_version != 1 {
+    if project.scenes.is_empty() {
+        return resolve_cues(project);
+    }
+    let mut expanded = project.clone();
+    expanded.scenes.clear();
+    let mut scene_ids = std::collections::HashSet::new();
+    let mut markers = Vec::new();
+    for (index, scene) in project.scenes.iter().enumerate() {
+        if scene.id.trim().is_empty()
+            || !scene_ids.insert(&scene.id)
+            || project.cues.iter().any(|cue| cue.id == scene.id)
+        {
+            return Err(error(
+                "invalid_scene_id",
+                "Scene IDs must be nonempty and unique among scenes and cues",
+                Some(&scene.id),
+                None,
+                None,
+            ));
+        }
+        let mut marker = format!("__scenechime_scene_{index}");
+        while expanded.cues.iter().any(|cue| cue.id == marker) {
+            marker.push('_');
+        }
+        let start = match &scene.at {
+            SceneAnchor::Full(anchor) => anchor.clone(),
+            SceneAnchor::Shorthand(value) => scene_anchor(project, value, &scene.id)?,
+        };
+        expanded.cues.push(Cue {
+            id: marker.clone(),
+            kind: CueKind::Image,
+            start,
+            ..Cue::default()
+        });
+        markers.push(marker);
+    }
+    let mut timeline = resolve_cues(&expanded)?;
+    let by_id: HashMap<_, _> = timeline
+        .cues
+        .iter()
+        .map(|cue| (cue.id.as_str(), cue.start_ms))
+        .collect();
+    let scenes = project
+        .scenes
+        .iter()
+        .zip(&markers)
+        .map(|(scene, marker)| ResolvedScene {
+            id: scene.id.clone(),
+            start_ms: by_id[marker.as_str()],
+        })
+        .collect();
+    timeline.cues.retain(|cue| !markers.contains(&cue.id));
+    timeline.scenes = scenes;
+    Ok(timeline)
+}
+
+fn scene_anchor(
+    project: &Project,
+    shorthand: &str,
+    scene_id: &str,
+) -> Result<Anchor, TimelineError> {
+    let text = shorthand.trim();
+    if text == "start" {
+        return Ok(Anchor::Absolute { at_ms: 0 });
+    }
+    let (reference, offset_ms) = if let Some((reference, offset)) = text.rsplit_once('+') {
+        let (whole, fractional) = offset.trim().split_once('.').unwrap_or((offset.trim(), ""));
+        if fractional.len() > 3
+            || (!fractional.is_empty() && !fractional.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(error(
+                "invalid_scene_anchor",
+                "Scene offset must have at most three decimal places",
+                Some(scene_id),
+                None,
+                None,
+            ));
+        }
+        let seconds = whole
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| {
+                error(
+                    "invalid_scene_anchor",
+                    "Invalid scene offset in seconds",
+                    Some(scene_id),
+                    None,
+                    None,
+                )
+            })?;
+        let fraction = if fractional.is_empty() {
+            0
+        } else {
+            fractional.parse::<i64>().unwrap() * 10_i64.pow(3 - fractional.len() as u32)
+        };
+        let offset = seconds
+            .checked_mul(1000)
+            .and_then(|n| n.checked_add(fraction))
+            .ok_or_else(|| {
+                error(
+                    "time_overflow",
+                    "Scene offset is too large",
+                    Some(scene_id),
+                    None,
+                    None,
+                )
+            })?;
+        (reference.trim(), offset)
+    } else {
+        (text, 0)
+    };
+    let id = if reference == "song" {
+        if project
+            .cues
+            .iter()
+            .any(|cue| cue.id == "song" && cue.kind == CueKind::Song)
+        {
+            "song".to_owned()
+        } else {
+            let songs: Vec<_> = project
+                .cues
+                .iter()
+                .filter(|cue| cue.kind == CueKind::Song)
+                .collect();
+            if songs.len() != 1 {
+                return Err(error(
+                    "ambiguous_scene_song",
+                    "The song shorthand requires exactly one song or a song cue with ID song",
+                    Some(scene_id),
+                    Some(reference),
+                    None,
+                ));
+            }
+            songs[0].id.clone()
+        }
+    } else if let Some(cue) = project.cues.iter().find(|cue| cue.id == reference) {
+        cue.id.clone()
+    } else if let Some(cue) = project
+        .cues
+        .iter()
+        .find(|cue| cue.line_id.as_deref() == Some(reference))
+    {
+        cue.id.clone()
+    } else {
+        reference.to_owned()
+    };
+    if id.is_empty() {
+        return Err(error(
+            "invalid_scene_anchor",
+            "Scene anchor is empty",
+            Some(scene_id),
+            None,
+            None,
+        ));
+    }
+    Ok(Anchor::CueStart { cue: id, offset_ms })
+}
+
+fn resolve_cues(project: &Project) -> Result<Timeline, TimelineError> {
+    if !matches!(project.schema_version, 1 | 2) {
         return Err(error(
             "unsupported_schema_version",
             format!(
-                "Unsupported schema version {}; expected 1",
+                "Unsupported schema version {}; expected 1 or 2",
                 project.schema_version
             ),
             None,
@@ -126,6 +294,42 @@ pub fn resolve(project: &Project) -> Result<Timeline, TimelineError> {
                     Some(&cue.id),
                     None,
                     Some(word),
+                ));
+            }
+        }
+    }
+
+    let mut line_ids = HashMap::new();
+    for (index, cue) in cues.iter().enumerate() {
+        if let Some(line_id) = &cue.line_id {
+            if line_id.trim().is_empty() {
+                return Err(error(
+                    "empty_line_id",
+                    "Line ID must not be empty or whitespace",
+                    Some(&cue.id),
+                    None,
+                    None,
+                ));
+            }
+            if line_ids.insert(line_id.as_str(), index).is_some() {
+                return Err(error(
+                    "duplicate_line_id",
+                    format!("Duplicate line ID {:?}", line_id),
+                    Some(&cue.id),
+                    None,
+                    None,
+                ));
+            }
+            if ids
+                .get(line_id.as_str())
+                .is_some_and(|&other| other != index)
+            {
+                return Err(error(
+                    "ambiguous_line_id",
+                    format!("Line ID {:?} is also another cue's ID", line_id),
+                    Some(&cue.id),
+                    Some(line_id),
+                    None,
                 ));
             }
         }
@@ -272,6 +476,7 @@ pub fn resolve(project: &Project) -> Result<Timeline, TimelineError> {
         total_duration_ms,
         audio_duration_ms,
         cues,
+        scenes: Vec::new(),
     })
 }
 
@@ -292,6 +497,7 @@ mod tests {
             speaker: None,
             text: None,
             placeholder: false,
+            ..Cue::default()
         }
     }
 
@@ -300,6 +506,7 @@ mod tests {
             schema_version: 1,
             episode_id: "episode".into(),
             cues,
+            ..Project::default()
         }
     }
 
@@ -456,7 +663,7 @@ mod tests {
     #[test]
     fn rejects_unsupported_schema_and_empty_id() {
         let mut p = project(vec![]);
-        p.schema_version = 2;
+        p.schema_version = 3;
         assert_eq!(resolve(&p).unwrap_err().code, "unsupported_schema_version");
         p.schema_version = 1;
         p.episode_id = " ".into();

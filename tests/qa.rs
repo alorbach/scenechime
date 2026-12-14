@@ -1,0 +1,208 @@
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Stdio},
+};
+
+fn invoke(root: &Path, args: &[&str]) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_scenechime"))
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{result}");
+    result
+}
+
+fn write_json(root: &Path, name: &str, value: &Value) {
+    fs::write(root.join(name), serde_json::to_vec(value).unwrap()).unwrap();
+}
+
+fn wave(path: &Path) {
+    let frames = 8000_u32;
+    let bytes = frames * 2;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&(bytes + 36).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&8000_u32.to_le_bytes());
+    wav.extend_from_slice(&16000_u32.to_le_bytes());
+    wav.extend_from_slice(&2_u16.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&bytes.to_le_bytes());
+    for i in 0..frames {
+        let v = ((i as f64 * 2.0 * std::f64::consts::PI * 330.0 / 8000.0).sin() * 4000.0) as i16;
+        wav.extend(v.to_le_bytes());
+    }
+    fs::write(path, wav).unwrap();
+}
+
+fn fixture() -> Value {
+    json!({"schema_version":2,"episode_id":"qa-fixture","cues":[
+        {"id":"voice.001","line_id":"001","kind":"speech","speaker":"Ada","text":"Sie hat 21 Sterne!",
+         "start":{"type":"absolute","at_ms":0},"duration_ms":1000,"asset":"take.wav"},
+        {"id":"voice.002","line_id":"002","kind":"speech","speaker":"Ada","text":"Geh jetzt heim.",
+         "start":{"type":"cue_end","cue":"voice.001"},"duration_ms":1000,"asset":"take.wav"}
+    ]})
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn incorrect_transcript_is_flagged_and_exception_suppresses_it() {
+    assert!(
+        Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    wave(&root.join("take.wav"));
+    let mut project = fixture();
+    write_json(root, "episode.json", &project);
+    write_json(
+        root,
+        "heard.json",
+        &json!({"lines":{"001":"Sie hat einundzwanzig Sterne.", "002":"Bleib lieber hier."}}),
+    );
+    let args = [
+        "qa",
+        "episode.json",
+        "--transcripts",
+        "heard.json",
+        "--details",
+    ];
+    let result = invoke(root, &args);
+    assert_eq!(result["lines"][0]["word_error_rate"], 0.0);
+    assert_eq!(result["lines"][0]["state"], "ok");
+    assert_eq!(result["lines"][1]["state"], "fail");
+    assert!(
+        result["lines"][1]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["code"] == "transcript_mismatch")
+    );
+    assert_eq!(result["passed"], false);
+    project["exceptions"] =
+        json!([{"line_id":"002","reason":"Intentional wording","approved_by":"Director"}]);
+    write_json(root, "episode.json", &project);
+    let result = invoke(
+        root,
+        &[
+            "qa",
+            "episode.json",
+            "--transcripts",
+            "heard.json",
+            "--details",
+            "--apply",
+        ],
+    );
+    assert_eq!(result["passed"], true);
+    assert_eq!(result["lines"][1]["state"], "ok");
+    assert_eq!(result["lines"][1]["findings"], json!([]));
+    assert!(root.join("qa-fixture-qa-report.json").is_file());
+}
+
+#[test]
+fn align_previews_and_writes_unique_word_marks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut project = fixture();
+    project["cues"][0]["text"] = json!("Lauf lauf!");
+    write_json(root, "episode.json", &project);
+    write_json(
+        root,
+        "words.json",
+        &json!({"words":[
+            {"word":"Lauf","start":0.1,"end":0.2},{"word":"lauf!","start":0.42,"end":0.57}
+        ]}),
+    );
+    let preview = invoke(
+        root,
+        &["align", "episode.json", "001", "--words", "words.json"],
+    );
+    assert_eq!(preview["word_marks_ms"], json!({"lauf":100,"lauf.2":420}));
+    assert_eq!(preview["matched_fraction"], 1.0);
+    assert_eq!(
+        fs::read(root.join("episode.json")).unwrap(),
+        serde_json::to_vec(&project).unwrap()
+    );
+    let result = invoke(
+        root,
+        &[
+            "align",
+            "episode.json",
+            "001",
+            "--words",
+            "words.json",
+            "--apply",
+        ],
+    );
+    assert_eq!(result["write"]["changed"], true);
+    let updated: Value =
+        serde_json::from_slice(&fs::read(root.join("episode.json")).unwrap()).unwrap();
+    assert_eq!(
+        updated["cues"][0]["word_marks_ms"],
+        preview["word_marks_ms"]
+    );
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn aliases_and_compounds_leave_raw_word_differences_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    wave(&root.join("take.wav"));
+    let mut project = fixture();
+    project["cues"][0]["text"] = json!("Lilly liest das Kinderbuch.");
+    project["cues"][1]["text"] = json!("Lilly sammelt viele kleine leuchtende Sterne.");
+    write_json(root, "episode.json", &project);
+    write_json(
+        root,
+        "heard.json",
+        &json!({"lines":{
+            "001":"Lili liest das Kinder Buch.",
+            "002":"Lili sammelt kleine leuchtende Sterne."
+        }}),
+    );
+    write_json(root, "aliases.json", &json!({"lili":"lilly"}));
+    let args = [
+        "qa",
+        "episode.json",
+        "--transcripts",
+        "heard.json",
+        "--aliases",
+        "aliases.json",
+        "--min-similarity",
+        "0.75",
+        "--details",
+    ];
+    let result = invoke(root, &args);
+    let compound = &result["lines"][0];
+    assert_eq!(compound["character_similarity"], 1.0);
+    assert_eq!(compound["similarity"], 1.0);
+    assert_eq!(compound["alias_replacements"], 1);
+    assert!(
+        compound["word_error_rate"].as_f64().unwrap()
+            > compound["normalized_word_error_rate"].as_f64().unwrap()
+    );
+    assert_eq!(compound["state"], "warn");
+    assert_eq!(compound["findings"][0]["code"], "transcript_variation");
+    let missing = &result["lines"][1];
+    assert_eq!(missing["state"], "warn");
+    assert!(
+        missing["missing_words"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("viele"))
+    );
+    assert_eq!(missing["findings"][0]["code"], "transcript_variation");
+}
