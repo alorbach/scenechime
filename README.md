@@ -2,7 +2,18 @@
 
 SceneChime resolves the timeline of an audio-fiction episode from a declarative YAML or JSON project. The Rust library and CLI support validation, input readiness checks, timeline planning, audio measurement and song replacement.
 
-Build with Rust 1.85.0 or newer. Use `cargo build --release --locked` to keep the tested dependency versions. The compiled CLI runs without Rust installed. Audio inspection and song replacement require `ffprobe` on PATH.
+## Installation
+
+The compiled CLI runs without Rust installed. See [CI and binary releases](docs/release.md) for builds and checksum verification. Install FFmpeg with both `ffmpeg` and `ffprobe` on PATH for media processing and integration tests. On Debian or Ubuntu use `sudo apt install ffmpeg`.
+
+To build from source, install [rustup](https://rustup.rs/) and Rust 1.85.0 or newer. An existing Rust 1.85.1 installation works with the committed lockfile. Run `cargo build --release --locked` to keep the tested dependency versions. The executable is in `target/release/`.
+
+```sh
+rustup toolchain install 1.85.0 --profile minimal
+cargo +1.85.0 test --locked --all-targets -- --include-ignored
+```
+
+## Quick start
 
 ```sh
 cargo run --locked -- validate examples/episode.yaml

@@ -1,0 +1,107 @@
+name: Release binaries
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: Check release tag matches package version
+        if: github.event_name == 'push'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, sys, tomllib
+          with open('Cargo.toml', 'rb') as f:
+              expected = 'v' + tomllib.load(f)['package']['version']
+          actual = os.environ['RELEASE_TAG']
+          if actual != expected:
+              sys.exit(f'Tag {actual!r} does not match package version {expected!r}')
+          PY
+      - name: Install audio tools
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Test, including audio integration tests
+        run: cargo test --locked --all-targets -- --include-ignored
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install musl tools
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package binary and license
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, shutil
+          target = os.environ['TARGET']
+          name = 'scenechime-' + target
+          stage = pathlib.Path('dist') / name
+          stage.mkdir(parents=True)
+          binary = 'scenechime.exe' if 'windows' in target else 'scenechime'
+          shutil.copy2(pathlib.Path('target') / target / 'release' / binary, stage / binary)
+          shutil.copy2('LICENSE', stage / 'LICENSE')
+          shutil.copy2('README.md', stage / 'README.md')
+          fmt = 'zip' if 'windows' in target else 'gztar'
+          shutil.make_archive(str(pathlib.Path('dist') / name), fmt, root_dir='dist', base_dir=name)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scenechime-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'push'
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: scenechime-*
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum scenechime-* > SHA256SUMS.txt
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          options=(--verify-tag --generate-notes)
+          if [[ "$RELEASE_TAG" == *-* ]]; then options+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" dist/* "${options[@]}"
