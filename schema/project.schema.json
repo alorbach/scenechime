@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SceneChime project",
+  "description": "Structural validation for a project. JSON Schema treats mathematically integral numbers like 1.0 as integers, but the Rust parser requires integer notation; validators can also lose precision for large integers. The engine additionally validates supported schema versions, unique cue IDs, reference existence, dependency cycles, anchor resolution and timing constraints. Zero-duration cues are permitted.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "episode_id", "cues"],
+  "properties": {
+    "schema_version": {"description": "Use integer notation; 1.0 is rejected by the parser even though JSON Schema accepts it.", "type": "integer", "minimum": 0, "maximum": 4294967295},
+    "episode_id": {"type": "string"},
+    "cues": {"type": "array", "items": {"$ref": "#/$defs/cue"}}
+  },
+  "$defs": {
+    "u64": {"description": "Use integer notation; 1.0 is rejected by the parser even though JSON Schema accepts it. Large values require exact integer handling.", "type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+    "i64": {"description": "Use integer notation; 1.0 is rejected by the parser even though JSON Schema accepts it. Large values require exact integer handling.", "type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807},
+    "cue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "start", "duration_ms"],
+      "properties": {
+        "id": {"type": "string"},
+        "kind": {"enum": ["speech", "pause", "sfx", "music_bed", "song", "image", "subtitle"]},
+        "start": {"$ref": "#/$defs/anchor"},
+        "duration_ms": {"$ref": "#/$defs/u64"},
+        "word_marks_ms": {
+          "type": "object",
+          "description": "Word identifiers mapped to offsets in milliseconds from the cue start.",
+          "additionalProperties": {"$ref": "#/$defs/u64"},
+          "default": {}
+        },
+        "asset": {"type": ["string", "null"], "default": null},
+        "speaker": {"type": ["string", "null"], "default": null},
+        "text": {"type": ["string", "null"], "default": null},
+        "placeholder": {"type": "boolean", "default": false}
+      }
+    },
+    "anchor": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "at_ms"],
+          "properties": {"type": {"const": "absolute"}, "at_ms": {"$ref": "#/$defs/u64"}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "cue"],
+          "properties": {"type": {"enum": ["cue_start", "cue_end"]}, "cue": {"type": "string"}, "offset_ms": {"$ref": "#/$defs/i64", "default": 0}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "cue", "word"],
+          "properties": {"type": {"const": "word"}, "cue": {"type": "string"}, "word": {"type": "string"}, "offset_ms": {"$ref": "#/$defs/i64", "default": 0}}
+        }
+      ]
+    }
+  }
+}

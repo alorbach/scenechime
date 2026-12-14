@@ -1,0 +1,74 @@
+schema_version: 1
+episode_id: first-night
+cues:
+  # The bed spans the transition from the first speech cue into the next.
+  - id: bed.night
+    kind: music_bed
+    start: {type: absolute, at_ms: 0}
+    duration_ms: 10000
+    asset: music/night.wav
+  - id: voice.ada.warning
+    kind: speech
+    start: {type: absolute, at_ms: 1000}
+    duration_ms: 2000
+    speaker: Ada
+    text: "Lauf! Die Tür fällt zu."
+    word_marks_ms: {lauf: 120}
+  - id: fx.door.slam
+    kind: sfx
+    start: {type: word, cue: voice.ada.warning, word: lauf, offset_ms: 0}
+    duration_ms: 650
+    asset: sfx/door.wav
+  - id: voice.ben.reply
+    kind: speech
+    start: {type: cue_end, cue: voice.ada.warning, offset_ms: 200}
+    duration_ms: 1800
+    speaker: Ben
+    text: "Ich bin gleich da."
+  - id: voice.cora.reply
+    kind: speech
+    start: {type: cue_end, cue: voice.ben.reply, offset_ms: 100}
+    duration_ms: 1400
+    speaker: Cora
+    text: "Beeilt euch!"
+  - id: song.placeholder
+    kind: song
+    start: {type: cue_end, cue: voice.cora.reply, offset_ms: 0}
+    duration_ms: 3000
+    placeholder: true
+  - id: voice.ada.closing
+    kind: speech
+    start: {type: cue_end, cue: song.placeholder}
+    duration_ms: 1500
+    speaker: Ada
+    text: "Jetzt sind wir sicher."
+  - id: image.01
+    kind: image
+    start: {type: absolute, at_ms: 0}
+    duration_ms: 2500
+    asset: images/01.png
+  - id: image.02
+    kind: image
+    start: {type: cue_end, cue: image.01}
+    duration_ms: 2500
+    asset: images/02.png
+  - id: image.03
+    kind: image
+    start: {type: cue_end, cue: image.02}
+    duration_ms: 2500
+    asset: images/03.png
+  - id: image.04
+    kind: image
+    start: {type: cue_end, cue: song.placeholder}
+    duration_ms: 1500
+    asset: images/04.png
+  - id: subtitle.warning
+    kind: subtitle
+    start: {type: cue_start, cue: voice.ada.warning}
+    duration_ms: 2000
+    text: "Lauf! Die Tür fällt zu."
+  - id: subtitle.closing
+    kind: subtitle
+    start: {type: cue_start, cue: voice.ada.closing}
+    duration_ms: 1500
+    text: "Jetzt sind wir sicher."
