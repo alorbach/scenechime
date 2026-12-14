@@ -1,0 +1,33 @@
+.github/workflows/ci.yml
+  s_eaca0945af0575::t_090f7047b8123f 1-16
+.github/workflows/release.yml
+  s_eaca0945af0575::t_766cdb5a99797c 1-107
+README.md
+  s_ecc763b14869cb::t_31707cddc5b0cb 5-16
+docs/release.md
+  s_eaca0945af0575::t_557737fcf866e2 1-9
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7461c69ea360b4e111644916abf083b142464e83",
+  "prompts": {},
+  "sessions": {
+    "s_eaca0945af0575": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e172d29b-6d94-4fbe-b339-f60e1f7c2d15",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    },
+    "s_ecc763b14869cb": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "65bb0014-1519-40b4-a8a4-1fbe0a193b4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    }
+  }
+}
