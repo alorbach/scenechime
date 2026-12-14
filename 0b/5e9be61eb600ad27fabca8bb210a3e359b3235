@@ -1,0 +1,33 @@
+docs/queue.md
+  s_08c3a4a5b483bf::t_1e7bfd75fda4a7 19-26
+docs/sfx.md
+  s_08c3a4a5b483bf::t_38a147a8510ea8 21-26
+docs/video.md
+  s_08c3a4a5b483bf::t_33c2d0054c2404 3,13
+src/extra.rs
+  s_08c3a4a5b483bf::t_c7881cf23f339b 9
+src/queue.rs
+  s_08c3a4a5b483bf::t_2cd57db96ba51e 569-935,940-950,994,1115-1141
+src/sfx.rs
+  s_08c3a4a5b483bf::t_fe6ff214ef269a 3,13,18,109,185-392,394-396,468
+src/video.rs
+  s_08c3a4a5b483bf::t_3a5814b05a1637 23-25,160-216,237-257,410,533-537,655-656,1052-1096
+tests/sfx.rs
+  s_08c3a4a5b483bf::t_5d0cecda69a339 152-359
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0b5e9be61eb600ad27fabca8bb210a3e359b3235",
+  "prompts": {},
+  "sessions": {
+    "s_08c3a4a5b483bf": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a275a6-1b0e-73a0-9e10-7b0794740ea3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    }
+  }
+}
