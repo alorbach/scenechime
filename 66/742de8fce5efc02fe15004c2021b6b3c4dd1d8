@@ -1,0 +1,19 @@
+src/mix.rs
+  s_08c3a4a5b483bf::t_63e21067bc6fd0 5,230,239-246,560-600,649-651,653,673
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "66742de8fce5efc02fe15004c2021b6b3c4dd1d8",
+  "prompts": {},
+  "sessions": {
+    "s_08c3a4a5b483bf": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a275a6-1b0e-73a0-9e10-7b0794740ea3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    }
+  }
+}
