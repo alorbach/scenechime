@@ -20,6 +20,9 @@ const MIN_AUDIO_BPS: u64 = 192_000;
 const AUDIO_BPS: u64 = 256_000;
 const AUDIO_FORMATS: &str = "wav,mp3,flac,ogg,aac,mov,matroska,webm,aiff,caf,w64,ape,wv,opus";
 const IMAGE_FORMATS: &str = "image2,png_pipe,jpeg_pipe,webp_pipe";
+const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
+const MAX_IMAGE_SIDE: u64 = 8192;
+const MAX_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
 const TRANSITION_SECONDS: f64 = 0.6;
 
 struct Options {
@@ -154,6 +157,63 @@ fn time_argument(milliseconds: u64) -> String {
     format!("{}.{:03}", milliseconds / 1000, milliseconds % 1000)
 }
 
+fn supported_image_dimensions(width: u64, height: u64) -> bool {
+    (1..=MAX_IMAGE_SIDE).contains(&width)
+        && (1..=MAX_IMAGE_SIDE).contains(&height)
+        && width * height <= MAX_IMAGE_PIXELS
+}
+
+fn image_dimensions(path: &Path) -> Result<(u64, u64), Value> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            IMAGE_FORMATS,
+            "-f",
+            "image2",
+            "-pattern_type",
+            "none",
+            "-max_pixels",
+            &MAX_IMAGE_PIXELS.to_string(),
+            "-threads",
+            "1",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "json",
+            "-i",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| {
+            error(
+                "ffprobe_start_failed",
+                "Could not start ffprobe. Make sure it is on PATH.",
+            )
+        })?;
+    let invalid = || {
+        error(
+            "scene_image_invalid",
+            "Could not read image dimensions within the supported size limits.",
+        )
+    };
+    if !output.status.success() {
+        return Err(invalid());
+    }
+    let data: Value = serde_json::from_slice(&output.stdout).map_err(|_| invalid())?;
+    data["streams"][0]["width"]
+        .as_u64()
+        .zip(data["streams"][0]["height"].as_u64())
+        .filter(|&(width, height)| width > 0 && height > 0)
+        .ok_or_else(invalid)
+}
+
 fn image(directory: &Path, asset: Option<&str>, id: &str) -> Result<PathBuf, Value> {
     let asset = asset.ok_or_else(|| {
         json!({"code":"missing_scene_image","message":"Supply an image for this scene.","cue_id":id})
@@ -173,6 +233,27 @@ fn image(directory: &Path, asset: Option<&str>, id: &str) -> Result<PathBuf, Val
             "message":"Scene images must be PNG, JPEG or WebP.",
             "cue_id":id
         }));
+    }
+
+    let too_large = || {
+        json!({
+            "code": "scene_image_too_large",
+            "message": "Use images of at most 16,777,216 pixels, 8192 pixels on either side and 128 MiB per file.",
+            "cue_id": id,
+        })
+    };
+    let size = fs::metadata(&path)
+        .map_err(|_| json!({"code": "scene_image_invalid", "cue_id": id}))?
+        .len();
+    if size > MAX_IMAGE_BYTES {
+        return Err(too_large());
+    }
+    let (width, height) = image_dimensions(&path).map_err(|mut value| {
+        value["cue_id"] = json!(id);
+        value
+    })?;
+    if !supported_image_dimensions(width, height) {
+        return Err(too_large());
     }
     Ok(path)
 }
@@ -326,7 +407,7 @@ fn subtitles(captions: &[Caption]) -> (String, String) {
         [V4+ Styles]\n\
         Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
         Style: Default,Arial,52,&H00FFFFFF,&H000000FF,&H00000000,&H90000000,0,0,0,0,100,100,0,0,1,3,1,2,70,70,65,1\n\
-        Style: Title,Arial,70,&H00FFFFFF,&H000000FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,4,1,8,90,90,92,1\n\n\
+        Style: Title,Arial,70,&H00FFFFFF,&H000000FF,&H68000000,&H68000000,-1,0,0,0,100,100,0,0,3,14,0,2,90,90,210,1\n\n\
         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
     );
     for (index, cue) in captions.iter().enumerate() {
@@ -449,6 +530,11 @@ fn render(options: Options) -> Result<Value, Value> {
     if frames < 2 {
         return Err(error("mix_too_short", "Video needs at least two frames."));
     }
+    let _lock = if options.dry_run {
+        None
+    } else {
+        Some(mix::acquire_render_lock()?)
+    };
     let stills = stills(&project, &resolved, directory, frames)?;
     let captions = captions(&project, &resolved, duration);
     let long_stills: Vec<_> = stills
@@ -471,7 +557,6 @@ fn render(options: Options) -> Result<Value, Value> {
     if options.dry_run {
         return Ok(plan);
     }
-    let _lock = mix::acquire_render_lock()?;
     // Keep segments and the final two-pass output on the same local filesystem.
     let workspace = tempfile::Builder::new()
         .prefix(".scenechime-video-")
@@ -567,6 +652,8 @@ fn add_still(command: &mut Command, path: &Path) {
             "none",
             "-loop",
             "1",
+            "-max_pixels",
+            &MAX_IMAGE_PIXELS.to_string(),
             "-framerate",
             "30",
             "-threads",
@@ -961,4 +1048,49 @@ fn verify(path: &Path, mix_duration_ms: u64) -> Result<Value, Value> {
         "ok":failures.is_empty(),"passed":failures.is_empty(),"profile":"spotify",
         "checks":checks,"failures":failures,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Caption, subtitles, supported_image_dimensions};
+
+    #[test]
+    fn image_size_limits_admit_4k_and_bound_pixel_count_and_sides() {
+        assert!(supported_image_dimensions(3840, 2160));
+        assert!(supported_image_dimensions(4096, 4096));
+        assert!(!supported_image_dimensions(6000, 3000));
+        assert!(!supported_image_dimensions(9000, 1600));
+        assert!(!supported_image_dimensions(0, 1080));
+    }
+
+    #[test]
+    fn title_uses_centered_lower_third_backplate() {
+        let (_, ass) = subtitles(&[Caption {
+            start_ms: 0,
+            end_ms: 900,
+            text: "Title\nEpisode".into(),
+            title: true,
+        }]);
+        let title: Vec<_> = ass
+            .lines()
+            .find_map(|line| line.strip_prefix("Style: Title,"))
+            .unwrap()
+            .split(',')
+            .collect();
+        let subtitle: Vec<_> = ass
+            .lines()
+            .find_map(|line| line.strip_prefix("Style: Default,"))
+            .unwrap()
+            .split(',')
+            .collect();
+        assert_eq!(title[14], "3", "ASS boxed background");
+        assert_eq!(title[4], "&H68000000", "translucent black outline");
+        assert_eq!(title[5], "&H68000000", "translucent black background");
+        assert_eq!(title[17], "2", "bottom center");
+        let title_margin = title[20].parse::<u32>().unwrap();
+        let subtitle_margin = subtitle[20].parse::<u32>().unwrap();
+        assert!((180..=240).contains(&title_margin));
+        assert!(title_margin >= subtitle_margin + 100);
+        assert!(ass.contains(r",Title,,0,0,0,,Title\NEpisode"));
+    }
 }

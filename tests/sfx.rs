@@ -149,3 +149,211 @@ fn invalid_catalog_gain_is_reported_and_blank_asset_is_resolved() {
         Some("bell.wav")
     );
 }
+
+#[test]
+fn generator_is_deterministic_previewable_and_idempotent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let catalog = root.join("catalog.json");
+    write(&catalog, json!({"clips":[]}));
+    let c = catalog.to_str().unwrap();
+    let before = fs::read(&catalog).unwrap();
+    let preview = call(&[
+        "generate",
+        c,
+        "ring1",
+        "--seed",
+        "42",
+        "--duration-ms",
+        "1000",
+    ])
+    .unwrap();
+    assert_eq!(preview["asset"]["dry_run"], true);
+    assert!(!root.join("ring1.wav").exists());
+    assert_eq!(fs::read(&catalog).unwrap(), before);
+    let generated = call(&[
+        "generate",
+        c,
+        "ring1",
+        "--seed",
+        "42",
+        "--duration-ms",
+        "1000",
+        "--apply",
+    ])
+    .unwrap();
+    assert_eq!(generated["catalog"]["changed"], true);
+    let first = fs::read(root.join("ring1.wav")).unwrap();
+    assert_eq!(&first[..4], b"RIFF");
+    assert_eq!(u32::from_le_bytes(first[24..28].try_into().unwrap()), 48000);
+    assert_eq!(first.len(), 96044);
+    assert_eq!(i16::from_le_bytes([first[44], first[45]]), 0);
+    let early_peak = first[44..92]
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs())
+        .max()
+        .unwrap();
+    assert!(
+        early_peak < 1_700,
+        "chime attack is too abrupt: {early_peak}"
+    );
+    assert_eq!(call(&["validate", c]).unwrap()["ok"], true);
+    let repeat = call(&[
+        "generate",
+        c,
+        "ring1",
+        "--seed",
+        "42",
+        "--duration-ms",
+        "1000",
+        "--apply",
+    ])
+    .unwrap();
+    assert_eq!(repeat["asset"]["changed"], false);
+    assert_eq!(repeat["catalog"]["changed"], false);
+    call(&[
+        "generate",
+        c,
+        "ring2",
+        "--seed",
+        "42",
+        "--duration-ms",
+        "1000",
+        "--apply",
+    ])
+    .unwrap();
+    assert_eq!(fs::read(root.join("ring2.wav")).unwrap(), first);
+    call(&[
+        "generate",
+        c,
+        "ring3",
+        "--seed",
+        "43",
+        "--duration-ms",
+        "1000",
+        "--apply",
+    ])
+    .unwrap();
+    assert_ne!(fs::read(root.join("ring3.wav")).unwrap(), first);
+    assert_eq!(
+        call(&[
+            "generate",
+            c,
+            "ring1",
+            "--seed",
+            "43",
+            "--duration-ms",
+            "1000",
+            "--apply"
+        ])
+        .unwrap_err()["code"],
+        "catalog_clip_conflict"
+    );
+    assert_eq!(fs::read(root.join("ring1.wav")).unwrap(), first);
+
+    let mut previous: serde_json::Value =
+        serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap();
+    assert_eq!(previous["clips"][0]["version"], "2");
+    previous["clips"][0]["version"] = json!("1");
+    write(&catalog, previous);
+    let previous_catalog = fs::read(&catalog).unwrap();
+    assert_eq!(
+        call(&[
+            "generate",
+            c,
+            "ring1",
+            "--seed",
+            "42",
+            "--duration-ms",
+            "1000",
+            "--apply",
+        ])
+        .unwrap_err()["code"],
+        "catalog_clip_conflict"
+    );
+    assert_eq!(fs::read(&catalog).unwrap(), previous_catalog);
+    assert_eq!(fs::read(root.join("ring1.wav")).unwrap(), first);
+}
+#[test]
+fn generator_refuses_unsafe_names_and_existing_audio() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let catalog = root.join("catalog.json");
+    write(&catalog, json!({"clips":[]}));
+    let c = catalog.to_str().unwrap();
+    let original = fs::read(&catalog).unwrap();
+    for name in ["../escape", "CON", "a.b"] {
+        assert_eq!(
+            call(&[
+                "generate",
+                c,
+                name,
+                "--seed",
+                "1",
+                "--duration-ms",
+                "1000",
+                "--apply"
+            ])
+            .unwrap_err()["code"],
+            "invalid_clip_name"
+        );
+    }
+    assert_eq!(
+        call(&[
+            "generate",
+            c,
+            "ring",
+            "--seed",
+            "1",
+            "--duration-ms",
+            "60001",
+            "--apply"
+        ])
+        .unwrap_err()["code"],
+        "invalid_duration"
+    );
+    fs::write(root.join("ring.wav"), b"keep").unwrap();
+    assert_eq!(
+        call(&[
+            "generate",
+            c,
+            "ring",
+            "--seed",
+            "1",
+            "--duration-ms",
+            "1000",
+            "--apply"
+        ])
+        .unwrap_err()["code"],
+        "target_exists"
+    );
+    assert_eq!(fs::read(root.join("ring.wav")).unwrap(), b"keep");
+    assert_eq!(fs::read(&catalog).unwrap(), original);
+}
+
+#[test]
+fn generator_rejects_normalized_name_conflict_without_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let catalog = root.join("catalog.json");
+    wav(&root.join("existing.wav"));
+    write(
+        &catalog,
+        json!({"clips":[{"name":" \tRiNg\n ","file":"existing.wav","duration_ms":1000,"license":"CC0","origin":"fixture","version":"1"}]}),
+    );
+    let before = fs::read(&catalog).unwrap();
+    let error = call(&[
+        "generate",
+        catalog.to_str().unwrap(),
+        "ring",
+        "--seed",
+        "42",
+        "--duration-ms",
+        "1000",
+        "--apply",
+    ])
+    .unwrap_err();
+    assert_eq!(error["code"], "catalog_clip_conflict");
+    assert_eq!(fs::read(&catalog).unwrap(), before);
+    assert!(!root.join("ring.wav").exists());
+}

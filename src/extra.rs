@@ -6,7 +6,7 @@ use std::{fs, path::Path};
 const COMMANDS: &[(&str, &str)] = &[
     (
         "sfx",
-        "sfx validate <catalog> | resolve <project> <catalog> [--dry-run | --apply]",
+        "sfx validate <catalog> | resolve <project> <catalog> | generate <catalog> <name> --seed N --duration-ms N [--dry-run | --apply]",
     ),
     (
         "qa",

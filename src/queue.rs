@@ -566,10 +566,388 @@ fn launch(path: &Path, dry_run: bool) -> Result<Value, Value> {
     }
 }
 
+mod resources {
+    use serde_json::{Value, json};
+
+    use super::{Kind, failure};
+
+    const MIB: u64 = 1024 * 1024;
+    const DEFAULT_RESERVE_MIB: u64 = 512;
+
+    pub(super) fn check_memory(kind: Kind, duration_ms: u64) -> Result<(), Value> {
+        let reserve_mib = match std::env::var("SCENECHIME_QUEUE_MEMORY_RESERVE_MIB") {
+            Ok(raw) => raw.parse::<u64>().ok(),
+            Err(std::env::VarError::NotPresent) => Some(DEFAULT_RESERVE_MIB),
+            Err(std::env::VarError::NotUnicode(_)) => None,
+        };
+        let reserve = reserve_mib
+            .and_then(|mib| mib.checked_mul(MIB))
+            .ok_or_else(|| {
+                failure(
+                    "queue_invalid_memory_reserve",
+                    "SCENECHIME_QUEUE_MEMORY_RESERVE_MIB must be a nonnegative MiB count.",
+                )
+            })?;
+        require_memory(
+            available_memory(),
+            required_memory(kind, duration_ms, reserve),
+        )
+    }
+
+    fn required_memory(kind: Kind, duration_ms: u64, reserve: u64) -> u64 {
+        let working = match kind {
+            // In addition to decoding buffers, allow for copies of an MP3
+            // produced at 192 kbit/s during atomic writes and backup checks.
+            Kind::Mix => (256 * MIB).saturating_add(duration_ms.saturating_mul(100)),
+            Kind::RenderVideo => 1024 * MIB,
+        };
+        working.saturating_add(reserve)
+    }
+
+    fn require_memory(available: Option<u64>, required: u64) -> Result<(), Value> {
+        match available {
+            Some(available) if available < required => Err(json!({
+                "code": "queue_memory_insufficient",
+                "available_bytes": available,
+                "required_bytes": required,
+            })),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn video_space_budget(duration_ms: u64) -> u64 {
+        // Lossless segments dominate disk use during two-pass encoding.
+        const SEGMENT_BYTES_PER_MS: u64 = 5_200;
+        const MP4_BYTES_PER_MS: u64 = 650;
+        duration_ms
+            .saturating_mul(SEGMENT_BYTES_PER_MS + 2 * MP4_BYTES_PER_MS)
+            .saturating_add(64 * MIB)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read(path: impl AsRef<std::path::Path>) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mem_available(contents: &str) -> Option<u64> {
+        contents.lines().find_map(|line| {
+            let mut fields = line.strip_prefix("MemAvailable:")?.split_whitespace();
+            let kib: u64 = fields.next()?.parse().ok()?;
+            (fields.next()? == "kB").then(|| kib.saturating_mul(1024))
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cgroup_dirs(membership: &str, mountinfo: &str) -> Vec<std::path::PathBuf> {
+        use std::path::{Component, Path, PathBuf};
+
+        fn mount_path(field: &str) -> PathBuf {
+            PathBuf::from(
+                field
+                    .replace("\\040", " ")
+                    .replace("\\011", "\t")
+                    .replace("\\012", "\n")
+                    .replace("\\134", "\\"),
+            )
+        }
+
+        let Some(member) = membership.lines().find_map(|line| line.strip_prefix("0::")) else {
+            return Vec::new();
+        };
+        let member = Path::new(member);
+        let mut dirs = Vec::new();
+        for line in mountinfo.lines() {
+            let Some((info, fs)) = line.split_once(" - ") else {
+                continue;
+            };
+            if fs.split_whitespace().next() != Some("cgroup2") {
+                continue;
+            }
+            let mut fields = info.split_whitespace().skip(3);
+            let (Some(root), Some(point)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            let root = mount_path(root);
+            let point = mount_path(point);
+            if !point.is_absolute() || !root.is_absolute() {
+                continue;
+            }
+            let relative = if let Ok(relative) = member.strip_prefix(&root) {
+                relative
+            } else if member == Path::new("/") && point == Path::new("/sys/fs/cgroup") {
+                // In a cgroup namespace the process can report its root as
+                // "/" while mountinfo names the same visible subtree.
+                Path::new("")
+            } else {
+                continue;
+            };
+            if relative
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+            {
+                continue;
+            }
+            let leaf = point.join(relative);
+            dirs.extend(
+                leaf.ancestors()
+                    .take_while(|parent| parent.starts_with(&point))
+                    .map(Path::to_path_buf),
+            );
+        }
+        dirs
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cgroup_headroom(limit: &str, used: &str) -> Option<u64> {
+        let limit: u64 = limit.trim().parse().ok()?;
+        let used: u64 = used.trim().parse().ok()?;
+        Some(limit.saturating_sub(used))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn available_memory() -> Option<u64> {
+        let host = read("/proc/meminfo").as_deref().and_then(mem_available);
+        let cgroup = read("/proc/self/cgroup")
+            .zip(read("/proc/self/mountinfo"))
+            .into_iter()
+            .flat_map(|(membership, mountinfo)| cgroup_dirs(&membership, &mountinfo))
+            .filter_map(|dir| {
+                cgroup_headroom(
+                    &read(dir.join("memory.max"))?,
+                    &read(dir.join("memory.current"))?,
+                )
+            })
+            .min();
+        host.into_iter().chain(cgroup).min()
+    }
+
+    #[cfg(windows)]
+    fn available_memory() -> Option<u64> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct MemoryStatus {
+            length: u32,
+            load: u32,
+            total_physical: u64,
+            available_physical: u64,
+            total_commit: u64,
+            available_commit: u64,
+            total_virtual: u64,
+            available_virtual: u64,
+            available_extended_virtual: u64,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+        }
+
+        let mut status = MemoryStatus {
+            length: std::mem::size_of::<MemoryStatus>() as u32,
+            ..Default::default()
+        };
+        // The API initializes a writable MEMORYSTATUSEX with its length set.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+            return None;
+        }
+        Some(status.available_physical.min(status.available_commit))
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    fn available_memory() -> Option<u64> {
+        None
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn admission_uses_estimated_job_memory_and_reserve() {
+            let mix = required_memory(Kind::Mix, 509_200, 512 * MIB);
+            let video = required_memory(Kind::RenderVideo, 509_200, 512 * MIB);
+            assert!(video > mix);
+            assert!(require_memory(None, video).is_ok());
+            assert!(require_memory(Some(video), video).is_ok());
+            assert_eq!(
+                require_memory(Some(video - 1), video).unwrap_err()["code"],
+                "queue_memory_insufficient"
+            );
+        }
+
+        #[test]
+        fn space_budget_accounts_for_segment_files() {
+            assert!(video_space_budget(509_200) > 3_000_000_000);
+            assert_eq!(video_space_budget(u64::MAX), u64::MAX);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn checks_host_and_nested_cgroup_values() {
+            use std::path::PathBuf;
+
+            assert_eq!(
+                mem_available("MemFree: 1 kB\nMemAvailable: 8192 kB\n"),
+                Some(8 * MIB)
+            );
+            assert_eq!(cgroup_headroom("1000\n", "400\n"), Some(600));
+            assert_eq!(cgroup_headroom("1000\n", "1001\n"), Some(0));
+            assert_eq!(cgroup_headroom("max\n", "2000\n"), None);
+            assert_eq!(
+                cgroup_dirs(
+                    "0::/slice/a/b\n",
+                    "45 1 0:27 /slice /sys/fs/cgroup ro - cgroup2 cgroup rw\n"
+                ),
+                [
+                    PathBuf::from("/sys/fs/cgroup/a/b"),
+                    PathBuf::from("/sys/fs/cgroup/a"),
+                    PathBuf::from("/sys/fs/cgroup"),
+                ],
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn volume_id(dir: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(dir).ok().map(|metadata| metadata.dev())
+}
+
+#[cfg(windows)]
+fn volume_id(dir: &Path) -> Option<u64> {
+    use std::{
+        ffi::c_void,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    };
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileInformation {
+        attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        number_of_links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(handle: *mut c_void, info: *mut FileInformation) -> i32;
+    }
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .ok()?;
+    let mut info = FileInformation::default();
+    // The directory handle remains open until the API fills the structure.
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    Some(u64::from(info.volume_serial))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn volume_id(_: &Path) -> Option<u64> {
+    None
+}
+
+fn existing_output_bytes<'a>(outputs: impl IntoIterator<Item = &'a Path>) -> Result<u64, Value> {
+    outputs
+        .into_iter()
+        .try_fold(0u64, |total, path| match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(total.saturating_add(meta.len())),
+            Ok(_) => Err(failure(
+                "queue_output_conflict",
+                "Render targets must be regular files.",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(total),
+            Err(error) => Err(io_failure(error)),
+        })
+}
+
+fn video_budget_with_backup(
+    duration_ms: u64,
+    backup_bytes: u64,
+    shared_volume: bool,
+) -> (u64, u64) {
+    let output_bytes = resources::video_space_budget(duration_ms)
+        .saturating_add(if shared_volume { backup_bytes } else { 0 });
+    (output_bytes, backup_bytes)
+}
+
+fn check_video_space(output: &Path, sidecars: &[PathBuf], duration_ms: u64) -> Result<(), Value> {
+    let dir = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let targets = std::iter::once(output).chain(sidecars.iter().map(PathBuf::as_path));
+    let backup_bytes = existing_output_bytes(targets)?;
+    let backup_dir = match std::env::var_os("SCENECHIME_BACKUP_DIR") {
+        Some(value) if backup_bytes > 0 => {
+            let directory = fs::canonicalize(value)
+                .ok()
+                .filter(|p| p.is_dir())
+                .ok_or_else(|| {
+                    failure(
+                        "backup_directory_invalid",
+                        "Backup directory must already exist.",
+                    )
+                })?;
+            Some(directory)
+        }
+        _ => None,
+    };
+    let backup_volume = backup_dir.as_deref().unwrap_or(dir);
+    // If device identity is unavailable, combine requirements on the output
+    // volume and also check the configured backup volume independently.
+    let shared_volume = match (volume_id(dir), volume_id(backup_volume)) {
+        (Some(output), Some(backup)) => output == backup,
+        _ => true,
+    };
+    let (output_needed, backup_needed) =
+        video_budget_with_backup(duration_ms, backup_bytes, shared_volume);
+    if fs2::available_space(dir).map_err(io_failure)? < output_needed {
+        return Err(failure(
+            "queue_space_insufficient",
+            "The video output directory has insufficient free space.",
+        ));
+    }
+    if backup_dir.is_some()
+        && fs2::available_space(backup_volume).map_err(io_failure)? < backup_needed
+    {
+        return Err(failure(
+            "queue_backup_space_insufficient",
+            "The video backup directory has insufficient free space.",
+        ));
+    }
+    Ok(())
+}
+
 fn preflight(queue: &Path, kind: Kind, args: &[String]) -> Result<(), Value> {
     let mut preview_args = args.to_owned();
     preview_args.push("--dry-run".into());
     let preview = kind.execute(&preview_args)?;
+    let duration_key = match kind {
+        Kind::Mix => "duration_ms",
+        Kind::RenderVideo => "audio_duration_ms",
+    };
+    let duration_ms = preview[duration_key].as_u64().ok_or_else(|| {
+        failure(
+            "queue_invalid_plan",
+            "Render preview did not specify a duration.",
+        )
+    })?;
+    resources::check_memory(kind, duration_ms)?;
     let collides = |target: &str| {
         let target = Path::new(target);
         target == queue
@@ -613,22 +991,7 @@ fn preflight(queue: &Path, kind: Kind, args: &[String]) -> Result<(), Value> {
                     "A render output would replace the queue file.",
                 ));
             }
-            let duration = preview["audio_duration_ms"].as_u64().unwrap_or_default();
-            // The profile targets about 590 kB/s. Budget two copies plus
-            // working overhead on the output filesystem before starting.
-            let needed = duration
-                .saturating_mul(1500)
-                .saturating_add(8 * 1024 * 1024);
-            let dir = Path::new(output)
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            if fs2::available_space(dir).map_err(io_failure)? < needed {
-                return Err(failure(
-                    "queue_space_insufficient",
-                    "The video output directory has insufficient free space.",
-                ));
-            }
+            check_video_space(Path::new(output), &sidecars, duration_ms)?;
         }
     }
     Ok(())
@@ -747,5 +1110,32 @@ pub fn run(args: &[String]) -> Result<Value, Value> {
         ("list" | "status", []) if !dry_run => Ok(read_state(&path)?.0.overview()),
         ("worker", []) if !dry_run => worker(&path),
         _ => Err(usage()),
+    }
+}
+
+#[cfg(test)]
+mod backup_budget_tests {
+    use super::*;
+
+    #[test]
+    fn budgets_existing_video_and_sidecars_on_the_correct_volume() {
+        let directory = tempfile::tempdir().unwrap();
+        let video = directory.path().join("episode.mp4");
+        let srt = video.with_extension("srt");
+        let ass = video.with_extension("ass");
+        fs::write(&video, [0; 31]).unwrap();
+        fs::write(&srt, [0; 19]).unwrap();
+        let backup =
+            existing_output_bytes([video.as_path(), srt.as_path(), ass.as_path()]).unwrap();
+        assert_eq!(backup, 50);
+        let fresh = resources::video_space_budget(500_000);
+        assert_eq!(
+            video_budget_with_backup(500_000, backup, true),
+            (fresh + 50, 50)
+        );
+        assert_eq!(
+            video_budget_with_backup(500_000, backup, false),
+            (fresh, 50)
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! Validate an effects catalog and resolve missing cue assets.
 use crate::{backup, load_project, model::CueKind, probe, timeline};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -10,12 +10,12 @@ use std::{
 fn error(code: &'static str, message: impl ToString) -> Value {
     json!({"code":code,"message":message.to_string()})
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Catalog {
     clips: Vec<Clip>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Clip {
     name: String,
@@ -106,7 +106,7 @@ fn validate(catalog: &Catalog, parent: &Path) -> (Vec<Value>, HashMap<usize, Val
     let mut valid = HashMap::new();
     let mut names = HashSet::new();
     for (i, clip) in catalog.clips.iter().enumerate() {
-        if clip.name.trim().is_empty() || !names.insert(clip.name.trim().to_lowercase()) {
+        if clip.name.trim().is_empty() || !names.insert(clip_name_key(&clip.name)) {
             errors.push(json!({"id":clip.name,"code":"invalid_or_duplicate_name"}));
             continue;
         }
@@ -182,7 +182,218 @@ fn compact(list: &[Value], details: bool) -> Value {
         json!(list.iter().take(5).collect::<Vec<_>>())
     }
 }
+// Integer-only synthesis keeps samples reproducible across platforms.
+fn chime(seed: u64, duration_ms: u64) -> Vec<u8> {
+    const RATE: u32 = 48_000;
+    let count = (duration_ms * 48) as usize;
+    let len = (count * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&RATE.to_le_bytes());
+    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&len.to_le_bytes());
+    let frequency = 440 + (seed % 441) as u32;
+    let step1 = (frequency * 65536) / RATE;
+    let step2 = ((frequency * 7 / 4) * 65536) / RATE;
+    let mut phase1 = (seed as u32) & 65535;
+    let mut phase2 = ((seed >> 32) as u32) & 65535;
+    let triangle = |phase: u32| -> i64 {
+        let p = i64::from(phase & 65535);
+        if p < 32768 {
+            2 * p - 32768
+        } else {
+            98303 - 2 * p
+        }
+    };
+    const ATTACK_SAMPLES: i64 = 240; // 5 ms at 48 kHz.
+    for i in 0..count {
+        let remaining = (count - i) as i64;
+        let decay = remaining * remaining * 32767 / ((count as i64) * (count as i64));
+        let attack = (i as i64).min(ATTACK_SAMPLES);
+        let envelope = decay * attack / ATTACK_SAMPLES;
+        let sample = ((triangle(phase1) * 2 + triangle(phase2)) * envelope / (32767 * 6)) as i16;
+        wav.extend_from_slice(&sample.to_le_bytes());
+        phase1 = phase1.wrapping_add(step1);
+        phase2 = phase2.wrapping_add(step2);
+    }
+    wav
+}
+fn clip_name_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+fn generate(args: &[String]) -> Result<Value, Value> {
+    if args.len() < 3 {
+        return Err(error(
+            "usage",
+            "Usage: sfx generate <catalog> <name> --seed <integer> --duration-ms <integer> [--license <text>] [--apply].",
+        ));
+    }
+    let catalog_path = Path::new(&args[1]);
+    let name = &args[2];
+    let upper = name.to_ascii_uppercase();
+    let reserved = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || reserved.contains(&upper.as_str())
+    {
+        return Err(error(
+            "invalid_clip_name",
+            "Use 1–64 ASCII letters, digits, hyphens or underscores; reserved device names are invalid.",
+        ));
+    }
+    let mut seed = None;
+    let mut duration = None;
+    let mut license = None::<String>;
+    let mut apply = false;
+    let mut dry = false;
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seed" if i + 1 < args.len() && seed.is_none() => {
+                seed = Some(
+                    args[i + 1]
+                        .parse::<u64>()
+                        .map_err(|_| error("invalid_seed", "Seed must be an unsigned integer."))?,
+                );
+                i += 2;
+            }
+            "--duration-ms" if i + 1 < args.len() && duration.is_none() => {
+                duration = Some(
+                    args[i + 1]
+                        .parse::<u64>()
+                        .map_err(|_| error("invalid_duration", "Duration must be 1–60000 ms."))?,
+                );
+                i += 2;
+            }
+            "--license" if i + 1 < args.len() && license.is_none() => {
+                let value = args[i + 1].trim();
+                if value.is_empty() {
+                    return Err(error("invalid_license", "License must not be empty."));
+                }
+                license = Some(value.to_owned());
+                i += 2;
+            }
+            "--apply" if !apply => {
+                apply = true;
+                i += 1;
+            }
+            "--dry-run" if !dry => {
+                dry = true;
+                i += 1;
+            }
+            _ => return Err(error("usage", "Unknown or repeated generate option.")),
+        }
+    }
+    if apply && dry {
+        return Err(error("usage", "--apply and --dry-run cannot be combined."));
+    }
+    let seed = seed.ok_or_else(|| error("usage", "--seed is required."))?;
+    let duration = duration
+        .filter(|n| (1..=60000).contains(n))
+        .ok_or_else(|| error("invalid_duration", "Duration must be 1–60000 ms."))?;
+    if is_network_or_device_path(catalog_path) {
+        return Err(error(
+            "invalid_catalog",
+            "Network or device paths are not supported.",
+        ));
+    }
+    let metadata =
+        fs::symlink_metadata(catalog_path).map_err(|e| error("catalog_read_failed", e))?;
+    if !metadata.is_file() {
+        return Err(error("invalid_catalog", "Catalog must be a regular file."));
+    }
+    let original = fs::read(catalog_path).map_err(|e| error("catalog_read_failed", e))?;
+    let extension = catalog_path
+        .extension()
+        .and_then(|v| v.to_str())
+        .map(str::to_ascii_lowercase);
+    let mut catalog: Catalog = match extension.as_deref() {
+        Some("json") => {
+            serde_json::from_slice(&original).map_err(|e| error("catalog_parse_failed", e))?
+        }
+        Some("yaml" | "yml") => {
+            serde_yaml_ng::from_slice(&original).map_err(|e| error("catalog_parse_failed", e))?
+        }
+        _ => {
+            return Err(error(
+                "unsupported_catalog_format",
+                "Expected .yaml, .yml or .json.",
+            ));
+        }
+    };
+    let filename = format!("{name}.wav");
+    let clip = Clip {
+        name: name.clone(),
+        file: filename.clone(),
+        duration_ms: duration,
+        tags: vec!["generated".into(), "chime".into()],
+        license: license.unwrap_or_else(|| "unspecified".into()),
+        origin: format!("scenechime:chime:seed={seed}"),
+        gain_db: None,
+        version: "2".into(),
+    };
+    let normalized_name = clip_name_key(name);
+    let same: Vec<_> = catalog
+        .clips
+        .iter()
+        .filter(|old| clip_name_key(&old.name) == normalized_name)
+        .collect();
+    if same.len() > 1 || same.first().is_some_and(|old| *old != &clip) {
+        return Err(error(
+            "catalog_clip_conflict",
+            "A different catalog entry already uses this name.",
+        ));
+    }
+    let new_entry = same.is_empty();
+    if new_entry {
+        catalog.clips.push(clip);
+    }
+    let serialized = if new_entry {
+        match extension.as_deref() {
+            Some("json") => serde_json::to_vec_pretty(&catalog)
+                .map_err(|e| error("catalog_serialize_failed", e))?,
+            _ => serde_yaml_ng::to_string(&catalog)
+                .map_err(|e| error("catalog_serialize_failed", e))?
+                .into_bytes(),
+        }
+    } else {
+        original.clone()
+    };
+    let parent = catalog_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let asset = parent.join(filename);
+    let wave = chime(seed, duration);
+    // Preview both writes before changing either file. On a subsequent catalog race,
+    // the already-created WAV is safe to reuse and the operation can be retried.
+    let _ = backup::create_or_same(&asset, &wave, true)?;
+    let _ = backup::write_if_current(catalog_path, &original, &serialized, true)?;
+    let asset_write = backup::create_or_same(&asset, &wave, !apply)?;
+    let catalog_write=backup::write_if_current(catalog_path,&original,&serialized,!apply).map_err(|e|json!({"code":"catalog_write_failed","message":"The WAV may exist, but the catalog was not updated. Retry after inspecting the error.","cause":e["code"],"asset":asset}))?;
+    Ok(
+        json!({"ok":true,"name":name,"seed":seed,"duration_ms":duration,"sample_rate":48000,"asset":asset_write,"catalog":catalog_write}),
+    )
+}
 pub fn run(args: &[String]) -> Result<Value, Value> {
+    if args.first().is_some_and(|command| command == "generate") {
+        return generate(args);
+    }
     if args.len() < 2 || !matches!(args[0].as_str(), "validate" | "resolve") {
         return Err(error(
             "usage",
@@ -254,7 +465,7 @@ pub fn run(args: &[String]) -> Result<Value, Value> {
             .clips
             .iter()
             .enumerate()
-            .filter(|(_, clip)| clip.name.trim().to_lowercase() == name)
+            .filter(|(_, clip)| clip_name_key(&clip.name) == name)
             .map(|(i, _)| i)
             .collect();
         let candidates = if exact.is_empty() {
