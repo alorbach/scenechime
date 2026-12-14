@@ -4,7 +4,7 @@ use std::{
     process::ExitCode,
 };
 
-use scenechime::{apply, load_project, probe, replacement, timeline};
+use scenechime::{apply, load_project, probe, replacement, status, timeline};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -43,12 +43,18 @@ fn run() -> Result<String, Value> {
     match args.as_slice() {
         [command] if matches!(command.to_str(), Some("--help" | "-h" | "help")) => Ok(json!({
             "ok": true,
-            "commands": ["validate <project>", "plan <project>", "probe <audio-file>", "plan <project> --replace-song <song-id> <audio-file>", "replace-song <project> <song-id> <audio-file> --apply"],
+            "commands": ["validate <project>", "plan <project>", "probe <audio-file>", "status <project> [--details]", "plan <project> --replace-song <song-id> <audio-file>", "replace-song <project> <song-id> <audio-file> --apply"],
             "formats": ["yaml", "json"]
         }).to_string()),
         [command, path] if command == "probe" => {
             let duration_ms = probe::duration_ms(Path::new(path)).map_err(|error| json!(error))?;
             Ok(json!({ "ok": true, "duration_ms": duration_ms }).to_string())
+        }
+        [command, path] if command == "status" => {
+            Ok(status::inspect(Path::new(path), false)?.to_string())
+        }
+        [command, path, flag] if command == "status" && flag == "--details" => {
+            Ok(status::inspect(Path::new(path), true)?.to_string())
         }
         [command, path] if command == "validate" || command == "plan" => {
             let project = load_project(Path::new(&path)).map_err(|error| json!(error))?;
@@ -107,6 +113,6 @@ fn run() -> Result<String, Value> {
 fn invalid_arguments() -> Value {
     json!({
         "code": "invalid_arguments",
-        "message": "Usage: scenechime validate <project> | plan <project> [--replace-song <song-id> <audio-file>] | probe <audio-file> | replace-song <project> <song-id> <audio-file> --apply"
+        "message": "Usage: scenechime validate <project> | plan <project> [--replace-song <song-id> <audio-file>] | probe <audio-file> | status <project> [--details] | replace-song <project> <song-id> <audio-file> --apply"
     })
 }

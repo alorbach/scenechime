@@ -6,6 +6,7 @@ pub mod apply;
 pub mod model;
 pub mod probe;
 pub mod replacement;
+pub mod status;
 pub mod timeline;
 
 use model::Project;

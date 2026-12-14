@@ -4,11 +4,22 @@ SceneChime resolves the timeline of an audio-fiction episode from a declarative 
 
 ```sh
 cargo run --locked -- validate examples/episode.yaml
+cargo run --locked -- status examples/episode.yaml
 cargo run --locked -- plan examples/episode.yaml
 cargo test --locked
 ```
 
 Each command emits one JSON object. A plain `plan` uses declared durations and returns sorted cues, their start and end times, the end of the last audio cue, and the end of the last cue across all kinds. Validation failures exit with a nonzero status and report an `error.code` with the affected cue and reference where applicable.
+
+## Check episode inputs
+
+Run `scenechime status <project>` to check the timeline and local assets without changing the episode. Asset paths in the document resolve from the project directory.
+
+- `ok` indicates whether the inspection succeeded. A missing or invalid project or an unresolvable timeline returns a nonzero exit code and an error. For a readable, valid project, use `ready` to decide whether its inputs are complete. This check covers the inputs only. It makes no claim about rendered media or publication.
+- `counts` includes every cue exactly once. The default `missing` and `errors` lists show up to five findings each in project order. When `truncated` is true, use `scenechime status <project> --details` for all findings and the IDs of completed cues.
+- `next` gives one action, prioritizing errors over missing inputs. Run status again after resolving a finding. A ready project points to `plan`.
+
+Placeholders count as missing. Pauses need no media. Subtitles require text, and speech cues require a speaker, text and a recording. Image checks cover readable, nonempty files. Audio checks use ffprobe and compare song duration to the declared milliseconds. Repeated references to the same recording share a probe within the invocation.
 
 ## Measure audio and preview a song replacement
 
