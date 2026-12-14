@@ -24,3 +24,9 @@ Both commands emit one JSON object. Successful `plan` results contain sorted cue
 Offsets default to zero. A `word_marks_ms` entry is measured from the owning cue's start. Keys identify a specific occurrence, so multiple occurrences can use separate keys such as `lauf.1` and `lauf.2`. The engine rejects duplicate keys in the map, missing references, duplicate cue IDs, cycles, word marks outside the owning cue, results before time zero, and integer overflow.
 
 In [the example episode](examples/episode.yaml), `fx.door.slam` is anchored to the `lauf` mark of the first speech cue. To model replacing the song placeholder, set its `duration_ms` from `3000` to `101000` and run `plan` again. The closing speech, fourth image, and closing subtitle each move 98 seconds. This version plans declared durations and marks. Asset probing, rendering, TTS, MCP, and legacy import are subsequent increments.
+
+## License
+
+SceneChime is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (AGPL-3.0-only).
+
+Commercial use is permitted under the AGPL. For alternative terms, contact the project owner to request a separate commercial license.
