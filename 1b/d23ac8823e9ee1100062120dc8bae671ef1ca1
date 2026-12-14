@@ -1,0 +1,145 @@
+README.md
+  s_77e3f59e543ceb::t_2b935ff6be8e86 3,27-39,74,100-115
+docs/backups.md
+  s_ecc763b14869cb::t_d73414f7437535 1-15
+docs/brief.md
+  s_f035e1deb5e315::t_c1905c707f1541 1-13
+docs/edits.md
+  s_08c3a4a5b483bf::t_39cbd0bbc74f7c 1-29
+docs/import.md
+  s_f035e1deb5e315::t_dcf0d4d21f9d8a 1-13
+docs/mcp.md
+  s_08c3a4a5b483bf::t_c11735c140e0e2 1-11
+docs/mix.md
+  s_ecc763b14869cb::t_6ee048313b93f7 1-17
+docs/qa.md
+  s_08c3a4a5b483bf::t_e344b91d09ef7c 1-25
+docs/queue.md
+  s_ecc763b14869cb::t_d1bc8717bd94dd 1-18
+docs/schema.md
+  s_f035e1deb5e315::t_486ec2c3dc1dc9 1-13
+docs/sfx.md
+  s_77e3f59e543ceb::t_5c7cfc00877d26 1-21
+docs/tts.md
+  s_08c3a4a5b483bf::t_712f8b6e3ad9c7 1-24
+docs/video.md
+  s_f035e1deb5e315::t_fddd366bb5c3f8 1-15
+examples/episode-v2.yaml
+  s_7215efe4165b19::t_e0fc4bcc974a0c 1-49
+schema/project.schema.json
+  s_f035e1deb5e315::t_5e62592708423c 7-11,13-83,86-379,383-388,390-409,413-415,418-532,540-551,556-574,579-598
+sfx/catalog.yaml
+  s_77e3f59e543ceb::t_06f2d1792c6485 1-2
+src/apply.rs
+  s_08c3a4a5b483bf::t_752c3a3ac2653b 4,12,58,128-130,135
+src/backup.rs
+  s_08c3a4a5b483bf::t_529d2abea80e00 1-586
+src/brief.rs
+  s_08c3a4a5b483bf::t_2e37dd2f829a6e 1-594
+src/edits.rs
+  s_08c3a4a5b483bf::t_9e0c2a9444d74d 1-893
+src/extra.rs
+  s_f035e1deb5e315::t_f85aa29442b1bc 1-147
+src/import.rs
+  s_08c3a4a5b483bf::t_a484d075fa54d5 1-1023
+src/lib.rs
+  s_ecc763b14869cb::t_3958b890fa41a4 6-11,14-15,17,20-21
+src/main.rs
+  s_f035e1deb5e315::t_ac21df98c60e20 11-12,30-37,43-46,48,53-54,57-59,121-135,143
+src/mcp.rs
+  s_08c3a4a5b483bf::t_a4d536e312a839 1-238
+src/mix.rs
+  s_ecc763b14869cb::t_9c2002bb25328c 1-980
+src/model.rs
+  s_08c3a4a5b483bf::t_a61d9c2f78550e 8,14-29,33,50-75,78,81,91-213,239-244
+src/qa.rs
+  s_08c3a4a5b483bf::t_4dba4a63bc5491 1-1350
+src/queue.rs
+  s_ecc763b14869cb::t_8c52d038ce18a2 1-751
+src/replacement.rs
+  s_08c3a4a5b483bf::t_d837ca9ae24b87 7,106-119,130,147-159,195,230
+src/sfx.rs
+  s_08c3a4a5b483bf::t_ba91edb0b7d868 1-322
+src/status.rs
+  s_08c3a4a5b483bf::t_04085b056a9da2 159,168-173,176-183,199-203,205-215,221-239,242,252-262,274-525,530-577,656-660
+src/timeline.rs
+  s_08c3a4a5b483bf::t_fd3b71c815cdb5 8,18-25,74-234,238,302-337,479,500,509,666
+src/tts.rs
+  s_f035e1deb5e315::t_5d49a9d38cdc66 1-1467
+src/video.rs
+  s_f035e1deb5e315::t_aa8e7bb67d8915 1-964
+tests/backup.rs
+  s_08c3a4a5b483bf::t_f6a373b284fed7 1-171
+tests/brief.rs
+  s_08c3a4a5b483bf::t_012b2d798dd2cf 1-123
+tests/edits.rs
+  s_08c3a4a5b483bf::t_2b87955fd45cc8 1-226
+tests/import.rs
+  s_08c3a4a5b483bf::t_572b2db7ea2b97 1-239
+tests/mcp.rs
+  s_08c3a4a5b483bf::t_b86f21957fad6f 1-149
+tests/migrate.rs
+  s_08c3a4a5b483bf::t_473412aec282fa 1-27
+tests/mix.rs
+  s_08c3a4a5b483bf::t_fd04821503c481 1-130
+tests/qa.rs
+  s_08c3a4a5b483bf::t_e8d390e209e951 1-208
+tests/queue.rs
+  s_08c3a4a5b483bf::t_8aaf943f67a422 1-161
+tests/schema.rs
+  s_08c3a4a5b483bf::t_acc36f1056f116 1-91
+tests/sfx.rs
+  s_08c3a4a5b483bf::t_08b5809bd3f154 1-151
+tests/tts.rs
+  s_08c3a4a5b483bf::t_a925bf523c2d3a 1-84
+tests/video.rs
+  s_08c3a4a5b483bf::t_54e8eb7dbb8eef 1-187
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1bd23ac8823e9ee1100062120dc8bae671ef1ca1",
+  "prompts": {},
+  "sessions": {
+    "s_08c3a4a5b483bf": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a275a6-1b0e-73a0-9e10-7b0794740ea3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    },
+    "s_7215efe4165b19": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3c50dae9-8d2c-402e-8c58-cb527c5905df",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    },
+    "s_77e3f59e543ceb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27642-ff41-7301-86b0-142fa3cdc474",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    },
+    "s_ecc763b14869cb": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "65bb0014-1519-40b4-a8a4-1fbe0a193b4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    },
+    "s_f035e1deb5e315": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "fcb5edfd-c63a-4265-80af-02bf35a40655",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    }
+  }
+}
