@@ -1,0 +1,47 @@
+Cargo.lock
+  s_ecc763b14869cb::t_bec4fd5c1c3282 22-24,48-57,111,113,174,264,266,269,279,281,285,287,305-326
+Cargo.toml
+  s_b114b2d4d5a26d::t_97580128ff2143 5,11
+README.md
+  s_08c3a4a5b483bf::t_7d9eba56f9c2f1 3-5
+src/apply.rs
+  s_08c3a4a5b483bf::t_5621b64736e518 67-77,221
+src/probe.rs
+  s_08c3a4a5b483bf::t_cf50739d757514 89-90,93-100
+src/replacement.rs
+  s_08c3a4a5b483bf::t_5c15ebf453281f 91-103
+src/timeline.rs
+  s_ecc763b14869cb::t_1b37379b709b9a 155-164
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a7ebf7abb1e769e6b5acf8ddd002f0a45b9ed684",
+  "prompts": {},
+  "sessions": {
+    "s_08c3a4a5b483bf": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a275a6-1b0e-73a0-9e10-7b0794740ea3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    },
+    "s_b114b2d4d5a26d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b2293769-1e46-4a73-af73-2061d2dd1817",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    },
+    "s_ecc763b14869cb": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "65bb0014-1519-40b4-a8a4-1fbe0a193b4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    }
+  }
+}
