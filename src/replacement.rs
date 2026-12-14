@@ -87,19 +87,20 @@ pub fn plan_replacement(
             word,
             ..
         } = &cue.start
-            && referenced == song_id
         {
-            let mut err = error(
-                "replacement_word_marks_required",
-                format!(
-                    "Cue {:?} depends on a word mark of the replaced song; fresh word marks are required",
-                    cue.id
-                ),
-                &cue.id,
-            );
-            err.reference = Some(song_id.to_owned());
-            err.word = Some(word.clone());
-            return Err(err);
+            if referenced == song_id {
+                let mut err = error(
+                    "replacement_word_marks_required",
+                    format!(
+                        "Cue {:?} depends on a word mark of the replaced song; fresh word marks are required",
+                        cue.id
+                    ),
+                    &cue.id,
+                );
+                err.reference = Some(song_id.to_owned());
+                err.word = Some(word.clone());
+                return Err(err);
+            }
         }
     }
 

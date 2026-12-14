@@ -86,17 +86,18 @@ fn parse_probe_output(data: &[u8]) -> Result<u64, ProbeError> {
                     .split(',')
                     .any(|name| matches!(name, "wav" | "flac" | "aiff" | "caf" | "w64"))
             });
-    if eligible
-        && let Some(value) = format
+    if eligible {
+        if let Some(value) = format
             .and_then(|f| f.duration.as_deref())
             .filter(|v| *v != "N/A")
-    {
-        return milliseconds(value).ok_or_else(|| {
-            error(
-                "invalid_audio_duration",
-                "The container duration is invalid or nonpositive.",
-            )
-        });
+        {
+            return milliseconds(value).ok_or_else(|| {
+                error(
+                    "invalid_audio_duration",
+                    "The container duration is invalid or nonpositive.",
+                )
+            });
+        }
     }
     Err(error(
         "audio_duration_unavailable",

@@ -152,16 +152,16 @@ pub fn resolve(project: &Project) -> Result<Timeline, TimelineError> {
                 word.map(String::as_str),
             )
         })?;
-        if let Some(word) = word
-            && !cues[parent].word_marks_ms.contains_key(word)
-        {
-            return Err(error(
-                "missing_word_mark",
-                format!("Cue {:?} has no word mark {:?}", reference, word),
-                Some(&cue.id),
-                Some(reference),
-                Some(word),
-            ));
+        if let Some(word) = word {
+            if !cues[parent].word_marks_ms.contains_key(word) {
+                return Err(error(
+                    "missing_word_mark",
+                    format!("Cue {:?} has no word mark {:?}", reference, word),
+                    Some(&cue.id),
+                    Some(reference),
+                    Some(word),
+                ));
+            }
         }
         dependency[i] = Some(parent);
         dependents[parent].push(i);

@@ -64,12 +64,17 @@ pub fn replace_song(
         fs::read_to_string(&project_path).map_err(|error| failure("project_read_failed", error))?;
     let mut project = format.parse(&original).map_err(|error| json!(error))?;
 
-    if let Some(song) = project.cues.iter().find(|cue| cue.id == song_id)
-        && song.kind == CueKind::Song
-        && !song.placeholder
-        && song.duration_ms == duration_ms
-        && song.asset.as_ref().is_some_and(|asset| {
-            fs::canonicalize(directory.join(asset)).is_ok_and(|path| path == audio_path)
+    if project
+        .cues
+        .iter()
+        .find(|cue| cue.id == song_id)
+        .is_some_and(|song| {
+            song.kind == CueKind::Song
+                && !song.placeholder
+                && song.duration_ms == duration_ms
+                && song.asset.as_ref().is_some_and(|asset| {
+                    fs::canonicalize(directory.join(asset)).is_ok_and(|path| path == audio_path)
+                })
         })
     {
         let current = timeline::resolve(&project).map_err(|error| json!(error))?;
@@ -213,8 +218,7 @@ fn lock_project(path: &Path) -> Result<File, Value> {
         .truncate(false)
         .open(path)
         .map_err(|error| failure("project_lock_failed", error))?;
-    lock.lock()
-        .map_err(|error| failure("project_lock_failed", error))?;
+    fs2::FileExt::lock_exclusive(&lock).map_err(|error| failure("project_lock_failed", error))?;
     Ok(lock)
 }
 

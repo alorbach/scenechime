@@ -1,6 +1,8 @@
 # SceneChime
 
-SceneChime resolves the timeline of an audio-fiction episode from a declarative YAML or JSON project. The Rust library and CLI support validation, timeline planning, audio measurement and song replacement.
+SceneChime resolves the timeline of an audio-fiction episode from a declarative YAML or JSON project. The Rust library and CLI support validation, input readiness checks, timeline planning, audio measurement and song replacement.
+
+Build with Rust 1.85.0 or newer. Use `cargo build --release --locked` to keep the tested dependency versions. The compiled CLI runs without Rust installed. Audio inspection and song replacement require `ffprobe` on PATH.
 
 ```sh
 cargo run --locked -- validate examples/episode.yaml
