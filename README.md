@@ -1,6 +1,6 @@
 # SceneChime
 
-SceneChime resolves the timeline of an audio-fiction episode from a declarative YAML or JSON project. The first implementation provides the Rust timeline library, the project schema, and two read-only CLI commands.
+SceneChime resolves the timeline of an audio-fiction episode from a declarative YAML or JSON project. The Rust library and read-only CLI support validation, timeline planning, audio measurement and song replacement previews.
 
 ```sh
 cargo run --locked -- validate examples/episode.yaml
@@ -8,7 +8,22 @@ cargo run --locked -- plan examples/episode.yaml
 cargo test --locked
 ```
 
-Both commands emit one JSON object. Successful `plan` results contain sorted cues, their start and end times, the end of the last audio cue, and the end of the last cue across all kinds. Validation failures exit with a nonzero status and report an `error.code` with the affected cue and reference where applicable.
+Each command emits one JSON object. A plain `plan` uses declared durations and returns sorted cues, their start and end times, the end of the last audio cue, and the end of the last cue across all kinds. Validation failures exit with a nonzero status and report an `error.code` with the affected cue and reference where applicable.
+
+## Measure audio and preview a song replacement
+
+Put `ffprobe` on PATH and pass a local recording. Relative command-line paths resolve from the working directory.
+
+```sh
+cargo run --locked -- probe "new song.wav"
+cargo run --locked -- plan examples/episode.yaml --replace-song song.placeholder "new song.wav"
+```
+
+`probe` reports the first audio stream's duration in milliseconds, rounded to the nearest millisecond. Duration metadata can include codec padding. A single-stream WAV, FLAC, AIFF, CAF or W64 file may use its container duration if the stream duration is missing.
+
+The replacement preview keeps the current project as the baseline. It measures the supplied recording, resolves the revised timeline in memory and reports the old and new song bounds, audio length and overall length. Each entry in `replacement.shifted` contains a cue ID, kind, old and new start and end times, and a signed `delta_ms`. A song-start anchor stays fixed. Word anchors into the original song require fresh word marks and block the preview.
+
+Run `cargo test --locked --test media -- --ignored` with both FFmpeg and ffprobe on PATH for a real WAV integration test.
 
 ## Project version 1
 
@@ -23,7 +38,7 @@ Both commands emit one JSON object. Successful `plan` results contain sorted cue
 
 Offsets default to zero. A `word_marks_ms` entry is measured from the owning cue's start. Keys identify a specific occurrence, so multiple occurrences can use separate keys such as `lauf.1` and `lauf.2`. The engine rejects duplicate keys in the map, missing references, duplicate cue IDs, cycles, word marks outside the owning cue, results before time zero, and integer overflow.
 
-In [the example episode](examples/episode.yaml), `fx.door.slam` is anchored to the `lauf` mark of the first speech cue. To model replacing the song placeholder, set its `duration_ms` from `3000` to `101000` and run `plan` again. The closing speech, fourth image, and closing subtitle each move 98 seconds. This version plans declared durations and marks. Asset probing, rendering, TTS, MCP, and legacy import are subsequent increments.
+In [the example episode](examples/episode.yaml), `fx.door.slam` is anchored to the `lauf` mark of the first speech cue. Replacing the three-second song placeholder with a 101-second recording moves the closing speech, fourth image and closing subtitle from 9.5 to 107.5 seconds.
 
 ## License
 

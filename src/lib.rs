@@ -3,6 +3,8 @@ use std::{fs, path::Path};
 use serde::Serialize;
 
 pub mod model;
+pub mod probe;
+pub mod replacement;
 pub mod timeline;
 
 use model::Project;
