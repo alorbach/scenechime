@@ -2,7 +2,7 @@
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{BufReader, BufWriter, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -227,19 +227,21 @@ fn ffmpeg() -> Command {
 }
 
 fn execute(mut command: Command, stage: &'static str) -> Result<Output, Value> {
-    let output = command.output().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            failure("ffmpeg_not_found", "Install FFmpeg and add it to PATH.")
-        } else {
-            failure("ffmpeg_start_failed", "Failed to start FFmpeg.")
-        }
-    })?;
+    let output = command.output().map_err(ffmpeg_start_error)?;
     if !output.status.success() {
         return Err(
             json!({"code":"ffmpeg_failed", "stage":stage, "exit_status":output.status.code()}),
         );
     }
     Ok(output)
+}
+
+fn ffmpeg_start_error(error: io::Error) -> Value {
+    if error.kind() == io::ErrorKind::NotFound {
+        failure("ffmpeg_not_found", "Install FFmpeg and add it to PATH.")
+    } else {
+        failure("ffmpeg_start_failed", "Failed to start FFmpeg.")
+    }
 }
 
 fn decode(clip: &Clip, path: &Path) -> Result<u64, Value> {
@@ -502,7 +504,6 @@ struct Measurement {
     true_peak: Option<f64>,
     threshold: Option<f64>,
     offset: Option<f64>,
-    duration_ms: u64,
 }
 
 fn input_command(path: &Path, raw: bool) -> Command {
@@ -522,8 +523,6 @@ fn measure(path: &Path, raw: bool, target: Target) -> Result<Measurement, Value>
     command.args([
         "-af",
         &format!("{}:print_format=json", target.filter()),
-        "-progress",
-        "pipe:1",
         "-f",
         "null",
         "-",
@@ -549,24 +548,54 @@ fn measure(path: &Path, raw: bool, target: Target) -> Result<Measurement, Value>
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|value| value.is_finite())
     };
-    let duration_us = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.strip_prefix("out_time_us=")?.parse::<u64>().ok())
-        .max()
-        .ok_or_else(|| {
-            failure(
-                "mix_invalid_measurement",
-                "FFmpeg did not report decoded audio duration.",
-            )
-        })?;
     Ok(Measurement {
         integrated: metric("input_i"),
         range: metric("input_lra"),
         true_peak: metric("input_tp"),
         threshold: metric("input_thresh"),
         offset: metric("target_offset"),
-        duration_ms: duration_us.saturating_add(500) / 1000,
     })
+}
+
+fn decoded_frames(path: &Path) -> Result<u64, Value> {
+    const STEREO_S16_FRAME_BYTES: u64 = 4;
+    let mut child = input_command(path, false)
+        .args([
+            "-loglevel",
+            "error",
+            "-c:a",
+            "pcm_s16le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(ffmpeg_start_error)?;
+    // Count decoded PCM bytes directly. FFmpeg progress timestamps for the
+    // null muxer can be zero, and MP3 container duration includes padding.
+    let mut stdout = child.stdout.take().expect("FFmpeg stdout is piped");
+    let bytes = io::copy(&mut stdout, &mut io::sink());
+    if bytes.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(io_failure)?;
+    let bytes = bytes.map_err(io_failure)?;
+    if !status.success() {
+        return Err(json!({"code":"ffmpeg_failed","stage":"duration","exit_status":status.code()}));
+    }
+    if bytes % STEREO_S16_FRAME_BYTES != 0 {
+        return Err(failure(
+            "mix_invalid_measurement",
+            "Decoded audio does not contain whole stereo sample frames.",
+        ));
+    }
+    Ok(bytes / STEREO_S16_FRAME_BYTES)
 }
 
 fn master(
@@ -617,9 +646,11 @@ fn master(
         .arg(mp3);
     execute(command, "encode")?;
     let mastered = measure(mp3, false, target)?;
-    if mastered.duration_ms.abs_diff(timeline_ms) > 10 {
+    let frames = decoded_frames(mp3)?;
+    let decoded_ms = (frames + FRAMES_PER_MS / 2) / FRAMES_PER_MS;
+    if frames.abs_diff(timeline_ms * FRAMES_PER_MS) > 10 * FRAMES_PER_MS {
         return Err(
-            json!({"code":"mix_duration_mismatch","expected_ms":timeline_ms,"decoded_ms":mastered.duration_ms}),
+            json!({"code":"mix_duration_mismatch","expected_ms":timeline_ms,"decoded_ms":decoded_ms}),
         );
     }
     let mut warnings = Vec::new();
@@ -639,7 +670,7 @@ fn master(
         warnings.push("loudness_outside_tolerance");
     }
     Ok(json!({
-        "duration_ms":mastered.duration_ms,
+        "duration_ms":decoded_ms,
         "lufs":mastered.integrated,
         "lra":mastered.range,
         "true_peak_dbtp":mastered.true_peak,
