@@ -1,0 +1,39 @@
+.gitignore
+  s_08c3a4a5b483bf::t_a2886b30a701f3 1
+Cargo.lock
+  s_08c3a4a5b483bf::t_b6a825d1750cd6 1-155
+Cargo.toml
+  s_08c3a4a5b483bf::t_101fd63558d471 1-11
+README.md
+  s_08c3a4a5b483bf::t_2e05e22b888302 1-26
+examples/episode.yaml
+  s_08c3a4a5b483bf::t_f3e688d0250cf6 1-74
+schema/project.schema.json
+  s_08c3a4a5b483bf::t_46b484a102aa0a 1-60
+src/lib.rs
+  s_08c3a4a5b483bf::t_b7aa8e9591323d 1-44
+src/main.rs
+  s_08c3a4a5b483bf::t_f807867f4b47a8 1-45
+src/model.rs
+  s_08c3a4a5b483bf::t_cec172f322f674 1-161
+src/timeline.rs
+  s_08c3a4a5b483bf::t_0c23c0947713be 1-476
+tests/cli.rs
+  s_08c3a4a5b483bf::t_35e680016d71a4 1-69
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "aadd9521e40cdbe624f00411287bf5144a487a29",
+  "prompts": {},
+  "sessions": {
+    "s_08c3a4a5b483bf": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a275a6-1b0e-73a0-9e10-7b0794740ea3",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    }
+  }
+}
