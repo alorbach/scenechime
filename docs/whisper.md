@@ -1,5 +1,12 @@
 # Troubleshoot local Whisper
 
+SceneChime uses one worker with four CPU threads, beam size 5 and temperature
+0.0 for both the initial transcription and the padded retry. A single
+temperature disables the library's higher-temperature fallback sampling.
+Repeated transcriptions may still differ across hardware, library or model
+versions and numerical backends. These settings do not guarantee identical
+results, and an ambiguous recording still needs listening review.
+
 SceneChime starts `python3` on Linux and macOS and `python` on Windows. The interpreter uses isolated mode, which excludes packages installed only in the user site-packages directory. Activate the virtual environment before launching SceneChime. To check the interpreter from the same shell, run `python3 -I -B -c "import faster_whisper"` or use `python` on Windows.
 
 The JSON error `qa_whisper_failed` includes a reason when the subprocess cannot start or complete.

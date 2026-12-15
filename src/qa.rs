@@ -218,7 +218,7 @@ import numpy as np
 job = json.load(sys.stdin)
 path = Path(job["model"])
 assert path.is_dir() and all((path / x).is_file() for x in ("model.bin", "config.json", "tokenizer.json"))
-model = WhisperModel(str(path), device=job["device"], compute_type="int8" if job["device"] == "cpu" else "float16", local_files_only=True)
+model = WhisperModel(str(path), device=job["device"], compute_type="int8" if job["device"] == "cpu" else "float16", cpu_threads=4, num_workers=1, local_files_only=True)
 result = {}
 for key, audio in job["audio"].items():
     text = []
@@ -228,7 +228,7 @@ for key, audio in job["audio"].items():
         samples = decode_audio(media, sampling_rate=16000) if retry else media
         duration = len(samples) / 16000 if retry else 0
         source = np.pad(samples, (8000, 8000)) if retry else samples
-        segments, _ = model.transcribe(source, language="de", word_timestamps=True, condition_on_previous_text=False, initial_prompt=job.get("cast_prompt") or None, vad_filter=False)
+        segments, _ = model.transcribe(source, language="de", beam_size=5, temperature=0.0, word_timestamps=True, condition_on_previous_text=False, initial_prompt=job.get("cast_prompt") or None, vad_filter=False)
         for segment in segments:
             text.append(segment.text)
             words.extend({"word": w.word, "start": max(0.0, min(duration, w.start - 0.5)) if retry else w.start, "end": max(0.0, min(duration, w.end - 0.5)) if retry else w.end} for w in segment.words or [] if not retry or (w.end > 0.5 and w.start < duration + 0.5))
@@ -497,6 +497,67 @@ fn tokens(text: &str) -> Vec<String> {
         out.push(word);
     }
     out
+}
+
+fn subtitle_artifact(expected: &[String], heard: &[String]) -> bool {
+    const CREDITS: &[&[&str]] = &[
+        &["untertitelung"],
+        &["untertitel", "von", "amara", "org"],
+        &["untertitel", "im", "auftrag", "des", "zdf"],
+    ];
+    CREDITS.iter().any(|credit| {
+        heard == *credit && !expected.windows(credit.len()).any(|words| words == *credit)
+    })
+}
+
+fn reduced_speech_tag(verb: &str) -> Option<&'static str> {
+    match verb {
+        "sagte" => Some("sagt"),
+        "fragte" => Some("fragt"),
+        "antwortete" => Some("antwortet"),
+        "seufzte" => Some("seufzt"),
+        "flüsterte" => Some("flüstert"),
+        "murmelte" => Some("murmelt"),
+        "rief" => Some("rif"),
+        _ => None,
+    }
+}
+
+fn speech_tag_variant(expected: &[String], heard: &[String], cast_subject: bool) -> bool {
+    let ([verb, subject @ ..], [spoken, rest @ ..]) = (expected, heard) else {
+        return false;
+    };
+    if subject.is_empty() {
+        return false;
+    }
+    // A small set of German narration verbs keeps fuzzy matching away from
+    // names, negation, and numbers. Require the exact remaining script words.
+    let Some(reduced) = reduced_speech_tag(verb) else {
+        return false;
+    };
+    if spoken != reduced && spoken != verb {
+        return false;
+    }
+    if rest == subject {
+        return true;
+    }
+    // Whisper can insert an article before a character's name. Other nouns
+    // generally use an article and could point to a different person.
+    if cast_subject {
+        if let [article, remainder @ ..] = rest {
+            if remainder == subject && matches!(article.as_str(), "der" | "die" | "das") {
+                return true;
+            }
+        }
+    }
+    // Whisper can split an elided ending and mistake the following pronoun
+    // for a detached article.
+    subject == ["er"] && rest == ["s", "der"] && spoken == reduced
+}
+
+fn partial_speech_tag(expected: &[String], heard: &[String]) -> bool {
+    matches!(expected, [verb, subject]
+        if reduced_speech_tag(verb).is_some() && heard == std::slice::from_ref(subject))
 }
 
 fn is_latin_letter(c: char) -> bool {
@@ -887,6 +948,20 @@ fn known_exception(project: &Project, cue: &Cue, code: &str) -> bool {
     })
 }
 
+struct TranscriptEvidence {
+    score: f64,
+    artifact: bool,
+    matches: bool,
+    short_variant: bool,
+    partial_tag: bool,
+}
+
+impl TranscriptEvidence {
+    fn plausible_with_artifact(&self) -> bool {
+        self.artifact || self.matches || self.short_variant || self.partial_tag
+    }
+}
+
 struct Line<'a> {
     cue: &'a Cue,
     audio: Option<PathBuf>,
@@ -1017,6 +1092,88 @@ impl<'a> Line<'a> {
         }
         self.missing = raw.missing;
         self.added = raw.added;
+        Ok(())
+    }
+
+    fn reconcile_transcripts(
+        &mut self,
+        project: &Project,
+        minimum: f64,
+        aliases: &Aliases,
+    ) -> Result<(), Value> {
+        let expected = tokens(self.cue.text.as_deref().unwrap_or_default());
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let short = expected.len() <= 3
+            && self
+                .signal
+                .as_ref()
+                .is_some_and(|signal| signal.duration_ms() <= 2000);
+        let cast_subject = short
+            && matches!(expected.as_slice(), [_, subject] if project.cast.keys().any(|name| {
+                tokens(name).as_slice() == std::slice::from_ref(subject)
+            }));
+        let assess = |transcript: &Transcript, known_score| {
+            let raw = tokens(&transcript.text);
+            let artifact = subtitle_artifact(&expected, &raw);
+            let (heard, _) = aliases.apply(&raw);
+            let score = if let Some(score) = known_score {
+                score
+            } else {
+                let cmp = compare(&expected, &heard)?;
+                scores(&expected, &heard, &cmp).2
+            };
+            Ok::<_, Value>(TranscriptEvidence {
+                score,
+                artifact,
+                matches: !heard.is_empty() && score >= minimum,
+                short_variant: short && speech_tag_variant(&expected, &heard, cast_subject),
+                partial_tag: cast_subject && partial_speech_tag(&expected, &heard),
+            })
+        };
+
+        let second = self
+            .second_hypothesis
+            .as_ref()
+            .map(|text| assess(text, None))
+            .transpose()?;
+        self.second_similarity = second.as_ref().map(|evidence| evidence.score);
+        let Some(hypothesis) = &self.hypothesis else {
+            return Ok(());
+        };
+        let first = assess(hypothesis, self.similarity)?;
+        let second = second.as_ref();
+        if first.artifact || second.is_some_and(|evidence| evidence.artifact) {
+            self.findings.insert("transcription_artifact", "warn");
+            // Ignore the credit as evidence. Keep a mismatch if the usable
+            // transcript contains a substantive contradiction.
+            if first.plausible_with_artifact()
+                && second.is_none_or(TranscriptEvidence::plausible_with_artifact)
+            {
+                self.findings.remove("transcript_mismatch");
+                if first.partial_tag || second.is_some_and(|evidence| evidence.partial_tag) {
+                    self.findings.insert("incomplete_speech_tag", "warn");
+                }
+                if (!first.matches && first.short_variant && !first.artifact)
+                    || second.is_some_and(|evidence| {
+                        !evidence.matches && evidence.short_variant && !evidence.artifact
+                    })
+                {
+                    self.findings.insert("short_line_variation", "warn");
+                }
+            } else {
+                self.findings.insert("transcript_mismatch", "fail");
+            }
+        } else if self.findings.contains_key("transcript_mismatch") {
+            if second.is_some_and(|evidence| evidence.matches) {
+                self.findings.remove("transcript_mismatch");
+                self.findings.insert("transcription_disagreement", "warn");
+            } else if first.short_variant && second.is_none_or(|evidence| evidence.short_variant) {
+                self.findings.remove("transcript_mismatch");
+                self.findings.insert("short_line_variation", "warn");
+            }
+        }
         Ok(())
     }
 
@@ -1404,7 +1561,11 @@ fn qa(args: &[String]) -> Result<Value, Value> {
                         .text
                         .chars()
                         .any(|c| c.is_alphabetic() && !is_latin_letter(c));
-                if artifact || heard.is_empty() || scores(&expected, &heard, &cmp).2 < 0.9 {
+                if artifact
+                    || subtitle_artifact(&expected, &tokens(&first.text))
+                    || heard.is_empty()
+                    || scores(&expected, &heard, &cmp).2 < 0.9
+                {
                     retry_audio.insert(line.cue.id.clone(), path.clone());
                 }
             }
@@ -1432,28 +1593,8 @@ fn qa(args: &[String]) -> Result<Value, Value> {
         };
         line.hypothesis = candidate(&primary);
         line.inspect(&project, minimum, &aliases)?;
-        if let Some(alternate) = candidate(&second) {
-            if line
-                .cue
-                .text
-                .as_deref()
-                .is_some_and(|text| !tokens(text).is_empty())
-            {
-                let expected = tokens(line.cue.text.as_deref().unwrap_or_default());
-                let (heard, _) = aliases.apply(&tokens(&alternate.text));
-                let cmp = compare(&expected, &heard)?;
-                let score = scores(&expected, &heard, &cmp).2;
-                line.second_similarity = Some(score);
-                if line.findings.contains_key("transcript_mismatch")
-                    && !heard.is_empty()
-                    && score >= minimum
-                {
-                    line.findings.remove("transcript_mismatch");
-                    line.findings.insert("transcription_disagreement", "warn");
-                }
-            }
-            line.second_hypothesis = Some(alternate);
-        }
+        line.second_hypothesis = candidate(&second);
+        line.reconcile_transcripts(&project, minimum, &aliases)?;
     }
     add_loudness_findings(&mut lines);
     let protected: BTreeSet<_> = lines

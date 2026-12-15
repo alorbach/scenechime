@@ -21,7 +21,10 @@ fn write_json(root: &Path, name: &str, value: &Value) {
 }
 
 fn wave(path: &Path) {
-    let frames = 8000_u32;
+    wave_with_frames(path, 8000);
+}
+
+fn wave_with_frames(path: &Path, frames: u32) {
     let bytes = frames * 2;
     let mut wav = b"RIFF".to_vec();
     wav.extend_from_slice(&(bytes + 36).to_le_bytes());
@@ -395,4 +398,195 @@ fn german_spelling_variants_are_conservative() {
     );
     assert_eq!(result["lines"][0]["state"], "ok");
     assert_ne!(result["lines"][1]["similarity"], 1.0);
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn short_lines_distinguish_minor_variation_artifacts_and_real_mismatches() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    wave(&root.join("short.wav"));
+    wave_with_frames(&root.join("long.wav"), 24_000);
+
+    // Both recognitions are supplied explicitly so this tests the decision logic
+    // without depending on the local speech model or stochastic inference.
+    let cases = [
+        (
+            "039",
+            "seufzte er.",
+            "SEUFZT'S DER",
+            "SEUFZT'S DER",
+            1000,
+            "warn",
+        ),
+        (
+            "041",
+            "fragte Ronja.",
+            "RONJA",
+            "UNTERTITELUNG",
+            1000,
+            "warn",
+        ),
+        (
+            "058",
+            "Alvar hielt kurz inne.",
+            "ALVAR HÜT, KURZINNE",
+            "ALVAR HÜTH-KURZINNE",
+            1000,
+            "fail",
+        ),
+        (
+            "067",
+            "sagte Alvar.",
+            "Sagt der ALVAR.",
+            "Sagt der ALVAR.",
+            1000,
+            "warn",
+        ),
+        (
+            "071",
+            "rief Ronja.",
+            "RIF, RONJA",
+            "RIF, RONJA",
+            1000,
+            "warn",
+        ),
+        (
+            "unregistered_subject",
+            "sagte Oma.",
+            "sagt der Oma.",
+            "sagt der Oma.",
+            1000,
+            "fail",
+        ),
+        (
+            "unregistered_partial",
+            "fragte jemand.",
+            "jemand",
+            "UNTERTITELUNG",
+            1000,
+            "fail",
+        ),
+        (
+            "046",
+            "gab Alvar zu.",
+            "gab Alvar zu.",
+            "gab Alvar zu.",
+            1000,
+            "ok",
+        ),
+        ("061", "Wieso?", "Wieso?", "Wieso?", 1000, "ok"),
+        (
+            "name",
+            "sagte Alvar.",
+            "sagte Ronja.",
+            "sagte Ronja.",
+            1000,
+            "fail",
+        ),
+        (
+            "negation",
+            "geh jetzt heim.",
+            "geh nicht heim.",
+            "geh nicht heim.",
+            1000,
+            "fail",
+        ),
+        (
+            "long",
+            "seufzte er.",
+            "SEUFZT'S DER",
+            "SEUFZT'S DER",
+            3000,
+            "fail",
+        ),
+        (
+            "literal",
+            "Untertitelung",
+            "Untertitelung",
+            "Untertitelung",
+            1000,
+            "ok",
+        ),
+        (
+            "contradiction",
+            "geh jetzt heim.",
+            "bleib lieber hier.",
+            "UNTERTITELUNG",
+            1000,
+            "fail",
+        ),
+        (
+            "artifact",
+            "fragte Ronja.",
+            "UNTERTITELUNG",
+            "fragte Ronja.",
+            1000,
+            "warn",
+        ),
+    ];
+    let cues: Vec<Value> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (id, expected, _, _, duration, _))| {
+            json!({"id":id,"line_id":id,"kind":"speech","speaker":"Ada","text":expected,
+            "start":{"type":"absolute","at_ms":i*5000},"duration_ms":duration,
+            "asset":if *duration > 2000 { "long.wav" } else { "short.wav" }})
+        })
+        .collect();
+    write_json(
+        root,
+        "episode.json",
+        &json!({"schema_version":2,"episode_id":"short-qa","cues":cues,
+        "cast":{
+            "ALVAR":{"provider":"test","voice_id":"alvar"},
+            "RONJA":{"provider":"test","voice_id":"ronja"}
+        }}),
+    );
+    let mut first = serde_json::Map::new();
+    let mut second = serde_json::Map::new();
+    for (id, _, heard, alternate, _, _) in &cases {
+        first.insert((*id).into(), json!(heard));
+        second.insert((*id).into(), json!(alternate));
+    }
+    write_json(root, "first.json", &json!({"lines":first}));
+    write_json(root, "second.json", &json!({"lines":second}));
+    let result = invoke(
+        root,
+        &[
+            "qa",
+            "episode.json",
+            "--transcripts",
+            "first.json",
+            "--second-transcripts",
+            "second.json",
+            "--details",
+            "--apply",
+        ],
+    );
+    let lines = result["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), cases.len());
+    for (id, _, heard, alternate, _, state) in cases {
+        let line = lines.iter().find(|line| line["cue_id"] == id).unwrap();
+        assert_eq!(line["state"], state, "{id}: {line}");
+        assert_eq!(line["hypothesis"], heard, "{id}");
+        assert_eq!(line["second_hypothesis"], alternate, "{id}");
+    }
+    let partial = lines.iter().find(|line| line["cue_id"] == "041").unwrap();
+    let findings = partial["findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding["code"] == "incomplete_speech_tag"),
+        "{partial}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding["code"] == "transcription_artifact"),
+        "{partial}"
+    );
+    let saved: Value =
+        serde_json::from_slice(&fs::read(root.join("short-qa-qa-report.json")).unwrap()).unwrap();
+    assert_eq!(saved["lines"], result["lines"]);
 }
