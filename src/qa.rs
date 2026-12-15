@@ -236,6 +236,93 @@ for key, audio in job["audio"].items():
 json.dump(result, sys.stdout, ensure_ascii=True)
 "#;
 
+fn whisper_error(reason: &'static str, message: &'static str) -> Value {
+    json!({"code":"qa_whisper_failed","reason":reason,"message":message})
+}
+
+fn python_missing() -> Value {
+    whisper_error(
+        "python_not_found",
+        "Python was not found. Activate the environment containing Python and faster-whisper before running SceneChime.",
+    )
+}
+
+fn whisper_stderr_tail(mut reader: impl Read) -> Vec<u8> {
+    const LIMIT: usize = 8192;
+    let mut tail = Vec::with_capacity(LIMIT);
+    let mut chunk = [0; LIMIT];
+    loop {
+        let count = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let overflow = (tail.len() + count).saturating_sub(LIMIT);
+        tail.drain(..overflow);
+        tail.extend_from_slice(&chunk[..count]);
+    }
+    tail
+}
+
+fn whisper_exit_error(stderr: &[u8]) -> Value {
+    // Return only fixed messages. Tracebacks can include project data and access credentials.
+    for line in String::from_utf8_lossy(stderr).lines().rev().map(str::trim) {
+        if line.starts_with("Python was not found") {
+            return python_missing();
+        }
+        if let Some(module) = line
+            .strip_prefix("ModuleNotFoundError: No module named '")
+            .and_then(|message| message.split_once('\'').map(|(name, _)| name))
+        {
+            return match module {
+                "faster_whisper" => whisper_error(
+                    "faster_whisper_missing",
+                    "The isolated Python interpreter cannot import faster-whisper. Install it in the active virtual environment or in Python's system site-packages.",
+                ),
+                "av" => whisper_error(
+                    "pyav_missing",
+                    "The isolated Python interpreter cannot import PyAV. Repair the faster-whisper dependencies in the active Python environment.",
+                ),
+                _ => whisper_error(
+                    "python_dependency_missing",
+                    "A Python dependency could not be imported. Check faster-whisper dependencies in the active Python environment.",
+                ),
+            };
+        }
+        if (line.starts_with("ImportError:")
+            || line.starts_with("AttributeError:")
+            || (line.starts_with("TypeError:") && line.contains("unexpected keyword argument")))
+            && line.contains("metadata_errors")
+        {
+            return whisper_error(
+                "pyav_incompatible",
+                "PyAV and faster-whisper are incompatible. Install a PyAV version compatible with the installed faster-whisper release in the active Python environment.",
+            );
+        }
+        if line.starts_with("ImportError:") {
+            return whisper_error(
+                "python_import_failed",
+                "A Python dependency failed during import. Check faster-whisper, PyAV, CTranslate2 and their native libraries in the active Python environment.",
+            );
+        }
+        if line.starts_with("RuntimeError:")
+            && ["CUDA", "cublas", "cudnn"]
+                .iter()
+                .any(|name| line.contains(name))
+        {
+            return whisper_error(
+                "cuda_failed",
+                "faster-whisper could not use CUDA. Check the CUDA and cuDNN installation or run with --device cpu.",
+            );
+        }
+    }
+    whisper_error(
+        "python_exit_failed",
+        "Local faster-whisper exited unsuccessfully. Check the active Python environment and local model files.",
+    )
+}
+
 fn whisper(
     model: &str,
     device: &str,
@@ -253,9 +340,9 @@ fn whisper(
     let request = json!({"model":model,"device":device,"audio":audio,"cast_prompt":cast_prompt,"retry":retry}).to_string();
     let python = if cfg!(windows) { "python" } else { "python3" };
     let failed = || {
-        error(
-            "qa_whisper_failed",
-            "Local faster-whisper failed. Check Python, tokenizer, model and device.",
+        whisper_error(
+            "python_io_failed",
+            "SceneChime could not exchange transcription data with Python.",
         )
     };
     // File-backed stdout avoids deadlocking against stdin while passing a batch.
@@ -267,19 +354,34 @@ fn whisper(
         .env_remove("HF_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(stdout.try_clone().map_err(|_| failed())?))
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| failed())?;
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => python_missing(),
+            _ => whisper_error(
+                "python_start_failed",
+                "Python could not be started. Check the active interpreter and its permissions.",
+            ),
+        })?;
+    // Drain stderr while writing stdin so startup failures can report their cause
+    // even if the child exits before consuming the batch.
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|stderr| std::thread::spawn(move || whisper_stderr_tail(stderr)));
     let sent = child
         .stdin
         .take()
         .ok_or_else(failed)
         .and_then(|mut stdin| stdin.write_all(request.as_bytes()).map_err(|_| failed()));
     let status = child.wait().map_err(|_| failed())?;
-    sent?;
+    let stderr = stderr_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
     if !status.success() {
-        return Err(failed());
+        return Err(whisper_exit_error(&stderr));
     }
+    sent?;
     use std::io::{Seek, SeekFrom};
     stdout.seek(SeekFrom::Start(0)).map_err(|_| failed())?;
     let mut result = Vec::new();
@@ -359,7 +461,23 @@ fn tokens(text: &str) -> Vec<String> {
         })
         .collect();
     let mut out = Vec::new();
-    for word in words {
+    let mut words = words.into_iter().peekable();
+    while let Some(word) = words.next() {
+        // Restrict spelling corrections to known words, preserving e.g. Maße/Masse.
+        if word == "daß" {
+            out.push("dass".into());
+            continue;
+        }
+        if word == "nr" {
+            out.push("nummer".into());
+            continue;
+        }
+        if word == "wär" && words.peek().is_some_and(|next| next == "s") {
+            words.next();
+            out.push("wäre".into());
+            out.push("es".into());
+            continue;
+        }
         // Normalize the German numeric adverb only when its prefix is an
         // actual number, so ordinary words ending in "mal" stay intact.
         if let Some(prefix) = word.strip_suffix("mal") {
@@ -774,6 +892,8 @@ struct Line<'a> {
     audio: Option<PathBuf>,
     signal: Option<Signal>,
     hypothesis: Option<Transcript>,
+    second_hypothesis: Option<Transcript>,
+    second_similarity: Option<f64>,
     similarity: Option<f64>,
     word_score: Option<f64>,
     char_score: Option<f64>,
@@ -792,6 +912,8 @@ impl<'a> Line<'a> {
             audio,
             signal: None,
             hypothesis: None,
+            second_hypothesis: None,
+            second_similarity: None,
             similarity: None,
             word_score: None,
             char_score: None,
@@ -919,6 +1041,8 @@ impl<'a> Line<'a> {
         json!({
             "cue_id":self.cue.id, "line_id":line_id(self.cue), "state":state,
             "speaker":self.cue.speaker, "hypothesis":self.hypothesis.map(|h|h.text),
+            "second_hypothesis":self.second_hypothesis.map(|h|h.text),
+            "second_similarity":self.second_similarity,
             "similarity":self.similarity, "word_similarity":self.word_score,
             "character_similarity":self.char_score, "word_error_rate":self.wer,
             "normalized_word_error_rate":self.normalized_wer, "alias_replacements":self.alias_count,
@@ -961,20 +1085,58 @@ fn add_loudness_findings(lines: &mut [Line<'_>]) {
 }
 
 fn selected_lines<'a>(project: &'a Project, filter: Option<&str>) -> Result<Vec<&'a Cue>, Value> {
-    let ids: BTreeSet<_> = filter.map_or_else(BTreeSet::new, |value| value.split(',').collect());
-    let lines: Vec<_> = project
+    let speech: Vec<_> = project
         .cues
         .iter()
-        .filter(|cue| {
-            cue.kind == CueKind::Speech
-                && (ids.is_empty() || ids.contains(line_id(cue)) || ids.contains(cue.id.as_str()))
-        })
+        .filter(|cue| cue.kind == CueKind::Speech)
         .collect();
-    if lines.is_empty()
-        || ids
-            .iter()
-            .any(|id| !lines.iter().any(|cue| line_id(cue) == *id || cue.id == *id))
-    {
+    let mut selected = BTreeSet::new();
+    if let Some(filter) = filter {
+        for id in filter.split(',').map(str::trim) {
+            let exact = speech.iter().copied().find(|cue| cue.id == id);
+            let matches: Vec<_> = if let Some(cue) = exact {
+                vec![cue]
+            } else {
+                let direct: Vec<_> = speech
+                    .iter()
+                    .copied()
+                    .filter(|cue| line_id(cue) == id)
+                    .collect();
+                if !direct.is_empty() {
+                    direct
+                } else if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                    speech
+                        .iter()
+                        .copied()
+                        .filter(|cue| {
+                            line_id(cue).strip_prefix("line:") == Some(id)
+                                || cue.id.strip_prefix("line:") == Some(id)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            if matches.len() > 1 {
+                return Err(error(
+                    "qa_lines_ambiguous",
+                    "A requested speech cue matches multiple lines. Use its exact cue ID.",
+                ));
+            }
+            let Some(cue) = matches.first() else {
+                return Err(error(
+                    "qa_lines_missing",
+                    "One or more requested speech cues are absent.",
+                ));
+            };
+            selected.insert(cue.id.as_str());
+        }
+    }
+    let lines: Vec<_> = speech
+        .into_iter()
+        .filter(|cue| filter.is_none() || selected.contains(cue.id.as_str()))
+        .collect();
+    if lines.is_empty() {
         return Err(error(
             "qa_lines_missing",
             "One or more requested speech cues are absent.",
@@ -1270,16 +1432,27 @@ fn qa(args: &[String]) -> Result<Value, Value> {
         };
         line.hypothesis = candidate(&primary);
         line.inspect(&project, minimum, &aliases)?;
-        if line.findings.contains_key("transcript_mismatch") {
-            if let Some(alternate) = candidate(&second) {
+        if let Some(alternate) = candidate(&second) {
+            if line
+                .cue
+                .text
+                .as_deref()
+                .is_some_and(|text| !tokens(text).is_empty())
+            {
                 let expected = tokens(line.cue.text.as_deref().unwrap_or_default());
                 let (heard, _) = aliases.apply(&tokens(&alternate.text));
                 let cmp = compare(&expected, &heard)?;
-                if !heard.is_empty() && scores(&expected, &heard, &cmp).2 >= minimum {
+                let score = scores(&expected, &heard, &cmp).2;
+                line.second_similarity = Some(score);
+                if line.findings.contains_key("transcript_mismatch")
+                    && !heard.is_empty()
+                    && score >= minimum
+                {
                     line.findings.remove("transcript_mismatch");
                     line.findings.insert("transcription_disagreement", "warn");
                 }
             }
+            line.second_hypothesis = Some(alternate);
         }
     }
     add_loudness_findings(&mut lines);
@@ -1460,5 +1633,44 @@ pub fn run(args: &[String]) -> Result<Value, Value> {
         Some("qa") => qa(&args[1..]),
         Some("align") => align(&args[1..]),
         _ => Err(usage()),
+    }
+}
+
+#[cfg(test)]
+mod whisper_tests {
+    use super::*;
+
+    #[test]
+    fn whisper_diagnoses_missing_packages_and_incompatible_pyav() {
+        for (stderr, reason) in [
+            (
+                "ModuleNotFoundError: No module named 'faster_whisper'",
+                "faster_whisper_missing",
+            ),
+            ("ModuleNotFoundError: No module named 'av'", "pyav_missing"),
+            (
+                "TypeError: open() got an unexpected keyword argument 'metadata_errors'",
+                "pyav_incompatible",
+            ),
+            (
+                "ImportError: cannot import name 'metadata_errors' from 'av'",
+                "pyav_incompatible",
+            ),
+        ] {
+            let error = whisper_exit_error(stderr.as_bytes());
+            assert_eq!(error["code"], "qa_whisper_failed");
+            assert_eq!(error["reason"], reason);
+        }
+    }
+
+    #[test]
+    fn whisper_unknown_stderr_is_not_exposed() {
+        let stderr = b"RuntimeError: private-fixture-sentinel (/path/to/private/project)";
+        let error = whisper_exit_error(stderr);
+        assert_eq!(error["code"], "qa_whisper_failed");
+        assert_eq!(error["reason"], "python_exit_failed");
+        let serialized = error.to_string();
+        assert!(!serialized.contains("private-fixture-sentinel"));
+        assert!(!serialized.contains("/path/to/private/project"));
     }
 }

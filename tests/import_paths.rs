@@ -197,3 +197,109 @@ fn relative_scene_image_symlink_does_not_fall_back_to_another_image() {
             .contains("video/images/a.png")
     );
 }
+
+fn distributed_import(root: &Path) -> serde_json::Value {
+    let paths = [
+        "recordings/manifest.json",
+        "mix/mix_meta.json",
+        "video/scenes.json",
+        "episode.json",
+    ]
+    .map(|name| root.join(name));
+    let [manifest, mix, scenes, output] = paths.each_ref().map(|p| p.to_str().unwrap());
+    call(&[
+        "import-legacy",
+        "--manifest",
+        manifest,
+        "--mix-meta",
+        mix,
+        "--scenes",
+        scenes,
+        "--assets-root",
+        root.to_str().unwrap(),
+        "--output",
+        output,
+        "--apply",
+    ])
+    .unwrap()
+}
+
+#[test]
+fn original_assets_win_ties_with_copies_but_exact_paths_still_win() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fixture(root);
+    for folder in [
+        "scenechime-test/copy",
+        "scenechime-test-older/copy",
+        "sound",
+    ] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join("ping.wav"), b"sample sound").unwrap();
+    }
+    fs::write(
+        root.join("mix/mix_meta.json"),
+        r#"{"line_starts":{},"intro_slot":[0,1],"intro_song":"ping.wav","markers":[{"kind":"sfx","time":1,"end":2,"clip":"scenechime-test/copy/ping.wav"}]}"#,
+    )
+    .unwrap();
+    let result = distributed_import(root);
+    assert_eq!(result["unresolved_assets"], serde_json::json!({}));
+    let project = load_project(&root.join("episode.json")).unwrap();
+    assert_eq!(project.cues[0].asset.as_deref(), Some("sound/ping.wav"));
+    assert_eq!(
+        project.cues[1].asset.as_deref(),
+        Some("scenechime-test/copy/ping.wav")
+    );
+}
+
+#[test]
+fn equally_ranked_audio_and_image_candidates_are_saved_as_ambiguities() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fixture(root);
+    fs::create_dir_all(root.join("another")).unwrap();
+    fs::write(root.join("another/a.png"), b"other image").unwrap();
+    for folder in ["another", "media"] {
+        fs::write(root.join(folder).join("ping.wav"), b"sample sound").unwrap();
+    }
+    fs::write(
+        root.join("mix/mix_meta.json"),
+        r#"{"line_starts":{},"intro_slot":[0,1],"intro_song":"ping.wav"}"#,
+    )
+    .unwrap();
+    let result = distributed_import(root);
+    let expected = serde_json::json!({
+        "intro.song": ["another/ping.wav", "media/ping.wav"],
+        "legacy.scene.000": ["another/a.png", "media/images/a.png"]
+    });
+    assert_eq!(result["unresolved_assets"], expected);
+    let project = load_project(&root.join("episode.json")).unwrap();
+    assert_eq!(project.cues[0].asset, None);
+    assert_eq!(project.scenes[0].image, None);
+    assert_eq!(
+        serde_json::json!(project.metadata.unwrap().unresolved_assets),
+        expected
+    );
+    let status = scenechime::status::inspect(&root.join("episode.json"), true).unwrap();
+    assert_eq!(status["ready"], false);
+    let missing = status["missing"].as_array().unwrap();
+    assert_eq!(missing.len(), 2);
+    for entry in missing {
+        assert_eq!(entry["code"], "asset_ambiguous");
+        assert_eq!(entry["candidates"], expected[entry["id"].as_str().unwrap()]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_a_symlink_tied_with_a_regular_media_candidate() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fixture(root);
+    fs::create_dir(root.join("another")).unwrap();
+    std::os::unix::fs::symlink(root.join("media/images/a.png"), root.join("another/a.png"))
+        .unwrap();
+    let error = call(&["import-legacy", root.to_str().unwrap()]).unwrap_err();
+    assert_eq!(error["code"], "import_symlink_rejected");
+    assert!(error["message"].as_str().unwrap().contains("another/a.png"));
+}

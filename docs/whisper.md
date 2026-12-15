@@ -1,0 +1,16 @@
+# Troubleshoot local Whisper
+
+SceneChime starts `python3` on Linux and macOS and `python` on Windows. The interpreter uses isolated mode, which excludes packages installed only in the user site-packages directory. Activate the virtual environment before launching SceneChime. To check the interpreter from the same shell, run `python3 -I -B -c "import faster_whisper"` or use `python` on Windows.
+
+The JSON error `qa_whisper_failed` includes a reason when the subprocess cannot start or complete.
+
+| Reason | What to check |
+|---|---|
+| `python_not_found` or `python_start_failed` | Python must be available on PATH and executable. |
+| `faster_whisper_missing` | Install faster-whisper in the active virtual environment or system Python environment. |
+| `pyav_missing`, `python_dependency_missing` or `python_import_failed` | Check the faster-whisper dependencies and their native libraries. |
+| `pyav_incompatible` | Install a PyAV version compatible with the installed faster-whisper release. |
+| `cuda_failed` | Check CUDA and cuDNN or use `--device cpu`. |
+| `python_io_failed` or `python_exit_failed` | Check temporary storage, local CTranslate2 model files and the Python environment. |
+
+SceneChime checks a bounded portion of stderr for known failure patterns. The report contains fixed descriptions and omits the original traceback and environment data.

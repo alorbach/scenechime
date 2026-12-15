@@ -147,6 +147,8 @@ pub struct EpisodeMetadata {
     pub cover: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_brief_markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unresolved_assets: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

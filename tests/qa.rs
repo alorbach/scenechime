@@ -53,6 +53,63 @@ fn fixture() -> Value {
 
 #[test]
 #[ignore = "requires FFmpeg"]
+fn lines_filter_accepts_imported_bare_ids_and_preserves_exact_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut project = fixture();
+    project["cues"][0]["id"] = json!("line:001");
+    project["cues"][0]["line_id"] = json!("line:001");
+    project["cues"][1]["id"] = json!("line:002");
+    project["cues"][1]["line_id"] = json!("line:002");
+    project["cues"][1]["start"]["cue"] = json!("line:001");
+    write_json(root, "episode.json", &project);
+    let one = invoke(root, &["qa", "episode.json", "--dry-run", "--lines", "001"]);
+    assert_eq!(one["speech_cues"], 1);
+    let both = invoke(
+        root,
+        &[
+            "qa",
+            "episode.json",
+            "--dry-run",
+            "--lines",
+            "001, line:002",
+        ],
+    );
+    assert_eq!(both["speech_cues"], 2);
+    let missing = Command::new(env!("CARGO_BIN_EXE_scenechime"))
+        .current_dir(root)
+        .args(["qa", "episode.json", "--dry-run", "--lines", "003"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&missing.stdout).unwrap()["error"]["code"],
+        "qa_lines_missing"
+    );
+
+    project["cues"][1]["id"] = json!("001");
+    project["cues"][1]["line_id"] = json!("002");
+    write_json(root, "episode.json", &project);
+    write_json(root, "heard.json", &json!({"001":"Geh jetzt heim."}));
+    wave(&root.join("take.wav"));
+    let exact = invoke(
+        root,
+        &[
+            "qa",
+            "episode.json",
+            "--transcripts",
+            "heard.json",
+            "--lines",
+            "001",
+            "--details",
+        ],
+    );
+    assert_eq!(exact["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(exact["lines"][0]["cue_id"], "001");
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
 fn legacy_keys_numbers_and_non_latin_artifacts_are_reported() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -260,4 +317,82 @@ fn aliases_and_compounds_leave_raw_word_differences_visible() {
             .contains(&json!("viele"))
     );
     assert_eq!(missing["findings"][0]["code"], "transcript_variation");
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn second_opinions_are_preserved_even_if_they_also_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    wave(&root.join("take.wav"));
+    write_json(root, "episode.json", &fixture());
+    write_json(
+        root,
+        "first.json",
+        &json!({"lines":{"001":"falsch","002":"falsch"}}),
+    );
+    write_json(
+        root,
+        "second.json",
+        &json!({"lines":{"001":"Sie hat 21 Sterne!","002":"anders"}}),
+    );
+    let args = [
+        "qa",
+        "episode.json",
+        "--transcripts",
+        "first.json",
+        "--second-transcripts",
+        "second.json",
+        "--details",
+        "--apply",
+    ];
+    let result = invoke(root, &args);
+    assert_eq!(
+        result["lines"][0]["second_hypothesis"],
+        "Sie hat 21 Sterne!"
+    );
+    assert_eq!(result["lines"][0]["second_similarity"], 1.0);
+    assert_eq!(result["lines"][0]["state"], "warn");
+    assert_eq!(result["lines"][1]["second_hypothesis"], "anders");
+    assert_eq!(result["lines"][1]["state"], "fail");
+    assert!(result["lines"][1]["second_similarity"].as_f64().unwrap() < 0.9);
+    let saved: Value =
+        serde_json::from_slice(&fs::read(root.join("qa-fixture-qa-report.json")).unwrap()).unwrap();
+    assert_eq!(
+        saved["lines"][0]["second_hypothesis"],
+        result["lines"][0]["second_hypothesis"]
+    );
+    assert_eq!(
+        saved["lines"][1]["second_similarity"],
+        result["lines"][1]["second_similarity"]
+    );
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn german_spelling_variants_are_conservative() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    wave(&root.join("take.wav"));
+    let mut project = fixture();
+    project["cues"][0]["text"] = json!("Daß Nummer 4 wär's wunderschön.");
+    project["cues"][1]["text"] = json!("Maße");
+    write_json(root, "episode.json", &project);
+    write_json(
+        root,
+        "heard.json",
+        &json!({"lines":{"001":"Dass Nr. 4 wäre es wunder-schön.","002":"Masse"}}),
+    );
+    let result = invoke(
+        root,
+        &[
+            "qa",
+            "episode.json",
+            "--transcripts",
+            "heard.json",
+            "--details",
+        ],
+    );
+    assert_eq!(result["lines"][0]["state"], "ok");
+    assert_ne!(result["lines"][1]["similarity"], 1.0);
 }

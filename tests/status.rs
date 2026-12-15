@@ -43,6 +43,50 @@ fn status(cwd: &Path, path: &Path, details: bool) -> (bool, Value) {
 }
 
 #[test]
+fn ambiguous_imported_assets_remain_actionable_until_assigned() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("episode.json");
+    let mut doc = json!({
+        "schema_version": 2, "episode_id": "test",
+        "metadata": {"unresolved_assets": {
+            "sound": ["one/sound.wav", "two/sound.wav"],
+            "picture": ["one/image.png", "two/image.png"]
+        }},
+        "cues": [{"id":"sound", "kind":"sfx", "start":{"type":"absolute","at_ms":0}, "duration_ms":100}],
+        "scenes": [{"id":"picture", "at":{"type":"absolute","at_ms":0}}]
+    });
+    fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let (ok, result) = status(dir.path(), &path, true);
+    assert!(ok, "{result}");
+    let missing = result["missing"].as_array().unwrap();
+    assert_eq!(missing.len(), 2);
+    assert_eq!(missing[0]["code"], "asset_ambiguous");
+    assert_eq!(
+        missing[0]["candidates"],
+        json!(["one/sound.wav", "two/sound.wav"])
+    );
+    assert_eq!(missing[1]["code"], "asset_ambiguous");
+    assert_eq!(
+        missing[1]["candidates"],
+        json!(["one/image.png", "two/image.png"])
+    );
+    assert_eq!(result["next"]["action"], "resolve_asset");
+
+    doc["cues"][0]["asset"] = json!("fixed.wav");
+    doc["scenes"][0]["image"] = json!("fixed.png");
+    fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let (ok, result) = status(dir.path(), &path, true);
+    assert!(ok, "{result}");
+    assert!(
+        result["missing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["code"] == "missing_file")
+    );
+}
+
+#[test]
 fn example_has_compact_and_detailed_status_without_changing_project() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("episode.yaml");

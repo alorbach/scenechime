@@ -278,6 +278,13 @@
             "string",
             "null"
           ]
+        },
+        "unresolved_assets": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {"type": "string"}
+          }
         }
       }
     },

@@ -1,7 +1,7 @@
 //! Read-only, compact input readiness for an episode.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
@@ -23,6 +23,7 @@ struct Issue {
     code: &'static str,
     action: &'static str,
     durations: Option<(u64, u64)>,
+    candidates: Vec<String>,
 }
 
 impl Issue {
@@ -33,6 +34,7 @@ impl Issue {
             code,
             action,
             durations: None,
+            candidates: Vec::new(),
         }
     }
 
@@ -44,6 +46,9 @@ impl Issue {
         if let Some((measured, declared)) = self.durations {
             value["measured_ms"] = json!(measured);
             value["declared_ms"] = json!(declared);
+        }
+        if details && !self.candidates.is_empty() {
+            value["candidates"] = json!(self.candidates);
         }
         value
     }
@@ -89,6 +94,7 @@ fn check(
     cue: &Cue,
     directory: &Path,
     cache: &mut HashMap<PathBuf, Result<u64, &'static str>>,
+    unresolved_assets: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Readiness {
     if cue.placeholder {
         return Readiness::Missing(Issue::new(cue, "placeholder", provide_action(cue.kind)));
@@ -113,6 +119,14 @@ fn check(
         _ => {}
     }
     let Some(asset) = cue.asset.as_ref().filter(|s| !s.trim().is_empty()) else {
+        if let Some(candidates) = unresolved_assets
+            .and_then(|m| m.get(&cue.id))
+            .filter(|v| !v.is_empty())
+        {
+            let mut issue = Issue::new(cue, "asset_ambiguous", "resolve_asset");
+            issue.candidates = candidates.clone();
+            return Readiness::Missing(issue);
+        }
         return Readiness::Missing(Issue::new(cue, "missing_asset", provide_action(cue.kind)));
     };
     let path = directory.join(asset);
@@ -201,8 +215,9 @@ pub fn inspect(path: &Path, details: bool) -> Result<Value, Value> {
     let mut script_done = 0usize;
     let mut image_done = 0usize;
     let mut image_total = 0usize;
+    let unresolved_assets = project.metadata.as_ref().map(|m| &m.unresolved_assets);
     for cue in &project.cues {
-        let readiness = check(cue, directory, &mut cache);
+        let readiness = check(cue, directory, &mut cache, unresolved_assets);
         if cue.kind == CueKind::Speech {
             speech_total += 1;
             script_done += usize::from(present(&cue.speaker) && present(&cue.text));
@@ -225,7 +240,7 @@ pub fn inspect(path: &Path, details: bool) -> Result<Value, Value> {
             asset: scene.image.clone(),
             ..Cue::default()
         };
-        let readiness = check(&cue, directory, &mut cache);
+        let readiness = check(&cue, directory, &mut cache, unresolved_assets);
         image_total += 1;
         image_done += usize::from(matches!(readiness, Readiness::Done));
         match readiness {

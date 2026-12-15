@@ -9,7 +9,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Component, Path, PathBuf},
 };
@@ -181,26 +181,44 @@ fn safe_relative_file(root: &Path, relative: &Path) -> Result<Option<PathBuf>, V
     Ok(media_file(root, relative)?.filter(|path| path.starts_with(root)))
 }
 
+enum AssetResolution {
+    Unavailable,
+    Path(String),
+    Ambiguous(Vec<String>),
+}
+
+fn test_output(path: &Path) -> bool {
+    path.parent().is_some_and(|parent| {
+        parent.components().any(|component| {
+            let Component::Normal(name) = component else {
+                return false;
+            };
+            let name = name.to_string_lossy().to_ascii_lowercase();
+            name == "scenechime-test" || name.starts_with("scenechime-test-")
+        })
+    })
+}
+
 fn resolve_asset(
     raw: &str,
     roots: &[&Path],
     parent: &Path,
     files: &[PathBuf],
-) -> Result<Option<String>, Value> {
+) -> Result<AssetResolution, Value> {
     let normalized = raw.replace('\\', "/");
     // Legacy projects may include absolute paths from another host. Do not query
     // UNC shares or permit parent traversal while considering those paths.
     if normalized.starts_with("//")
         && !(normalized.starts_with("//?/") && normalized.as_bytes().get(5) == Some(&b':'))
     {
-        return Ok(None);
+        return Ok(AssetResolution::Unavailable);
     }
     if normalized.split('/').any(|part| part == "..") {
-        return Ok(None);
+        return Ok(AssetResolution::Unavailable);
     }
     let parts: Vec<_> = normalized.split('/').filter(|s| !s.is_empty()).collect();
     let Some(basename) = parts.last().copied() else {
-        return Ok(None);
+        return Ok(AssetResolution::Unavailable);
     };
     if raw.trim().is_empty()
         || !matches!(
@@ -208,17 +226,17 @@ fn resolve_asset(
             Some(Component::Normal(_))
         )
     {
-        return Ok(None);
+        return Ok(AssetResolution::Unavailable);
     }
     let direct = Path::new(raw);
     if direct.is_absolute() {
         if let Some(path) = media_file(Path::new(""), direct)? {
-            return Ok(Some(relative_path(&path, parent)));
+            return Ok(AssetResolution::Path(relative_path(&path, parent)));
         }
     } else if !normalized.starts_with('/') {
         for root in roots {
             if let Some(path) = safe_relative_file(root, Path::new(&normalized))? {
-                return Ok(Some(relative_path(&path, parent)));
+                return Ok(AssetResolution::Path(relative_path(&path, parent)));
             }
         }
     }
@@ -240,22 +258,33 @@ fn resolve_asset(
                 .zip(parts.iter().rev())
                 .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
                 .count();
-            (score, p)
+            ((score, !test_output(p)), p)
         })
         .collect();
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    if let Some((score, first)) = candidates.first() {
-        if candidates.get(1).is_none_or(|(other, _)| other < score) {
-            if let Some(path) = media_file(Path::new(""), first)? {
-                return Ok(Some(relative_path(&path, parent)));
+    if let Some((score, _)) = candidates.first() {
+        let mut paths = Vec::new();
+        for (_, candidate) in candidates
+            .iter()
+            .take_while(|(candidate_score, _)| candidate_score == score)
+        {
+            if let Some(path) = media_file(Path::new(""), candidate)? {
+                paths.push(relative_path(&path, parent));
             }
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        match paths.len() {
+            0 => {}
+            1 => return Ok(AssetResolution::Path(paths.remove(0))),
+            _ => return Ok(AssetResolution::Ambiguous(paths)),
         }
     }
     let fallback = parent.join(basename);
     if fs::symlink_metadata(&fallback).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(symlink_rejected(&fallback, false));
     }
-    Ok(Some(basename.to_owned()))
+    Ok(AssetResolution::Path(basename.to_owned()))
 }
 fn at_time(ms: u64, song_end: u64, has_song: bool) -> Anchor {
     if has_song && ms >= song_end {
@@ -441,16 +470,26 @@ fn import_legacy(
     }
     paths.sort_unstable();
     paths.dedup();
-    let resolve = |value: &str, source: &Path| {
-        let base = tree_root.as_deref().unwrap_or(source);
-        // A relative path specified beside a source takes precedence. The
-        // shared asset root is the second exact lookup in explicit mode.
-        let mut roots = vec![base];
-        if let Some(root) = assets_root.as_deref() {
-            roots.push(root);
-        }
-        resolve_asset(value, &roots, parent, &paths)
-    };
+    let mut unresolved_assets = BTreeMap::new();
+    let mut resolve =
+        |id: &str, value: Option<&str>, source: &Path| -> Result<Option<String>, Value> {
+            let Some(value) = value else { return Ok(None) };
+            let base = tree_root.as_deref().unwrap_or(source);
+            // A relative path specified beside a source takes precedence. The
+            // shared asset root is the second exact lookup in explicit mode.
+            let mut roots = vec![base];
+            if let Some(root) = assets_root.as_deref() {
+                roots.push(root);
+            }
+            match resolve_asset(value, &roots, parent, &paths)? {
+                AssetResolution::Unavailable => Ok(None),
+                AssetResolution::Path(path) => Ok(Some(path)),
+                AssetResolution::Ambiguous(candidates) => {
+                    unresolved_assets.insert(id.to_owned(), candidates);
+                    Ok(None)
+                }
+            }
+        };
     let scene_data = read_json(&scene_file)?;
     let starts = mix
         .get("line_starts")
@@ -578,14 +617,15 @@ fn import_legacy(
             .and_then(Value::as_array)
             .and_then(|a| a.first())
             .and_then(Value::as_f64);
+        let cue_id = format!("line:{id}");
         let raw = st(event, "file_mp3").or_else(|| st(event, "file"));
-        let asset = raw.map(|p| resolve(p, manifest_dir)).transpose()?.flatten();
+        let asset = resolve(&cue_id, raw, manifest_dir)?;
         let duration_ms = asset
             .as_ref()
             .and_then(|p| crate::probe::duration_ms(&parent.join(p)).ok())
             .unwrap_or_else(|| end.saturating_sub(*start).saturating_sub(pause));
         project.cues.push(Cue {
-            id: format!("line:{id}"),
+            id: cue_id,
             kind: CueKind::Speech,
             start: anchored_line(*start, song_start, song_end, song.is_some()),
             duration_ms,
@@ -605,32 +645,26 @@ fn import_legacy(
             kind: CueKind::Song,
             start: Anchor::Absolute { at_ms: start },
             duration_ms: end - start,
-            asset: st(&mix, "day_song")
-                .map(|p| resolve(p, mix_dir))
-                .transpose()?
-                .flatten(),
+            asset: resolve("song", st(&mix, "day_song"), mix_dir)?,
             placeholder: st(&mix, "day_song").is_none(),
             ..Cue::default()
         });
     }
     if let Some((start, end)) = parse_slot(mix.get("intro_slot"))? {
-        let asset = st(&mix, "intro_song")
-            .or_else(|| {
-                mix.get("markers")
-                    .and_then(Value::as_array)
-                    .and_then(|markers| {
-                        markers.iter().find(|m| {
-                            st(m, "kind") == Some("song")
-                                && m.get("time")
-                                    .and_then(|v| seconds(v).ok())
-                                    .is_some_and(|time| time >= start && time <= end)
-                        })
+        let raw = st(&mix, "intro_song").or_else(|| {
+            mix.get("markers")
+                .and_then(Value::as_array)
+                .and_then(|markers| {
+                    markers.iter().find(|m| {
+                        st(m, "kind") == Some("song")
+                            && m.get("time")
+                                .and_then(|v| seconds(v).ok())
+                                .is_some_and(|time| time >= start && time <= end)
                     })
-                    .and_then(|m| st(m, "clip"))
-            })
-            .map(|p| resolve(p, mix_dir))
-            .transpose()?
-            .flatten();
+                })
+                .and_then(|m| st(m, "clip"))
+        });
+        let asset = resolve("intro.song", raw, mix_dir)?;
         let excerpt = asset
             .as_ref()
             .and_then(|p| crate::probe::duration_ms(&parent.join(p)).ok())
@@ -653,15 +687,14 @@ fn import_legacy(
             if end < start {
                 return Err(err("import_invalid_time", "Music end precedes start."));
             }
+            let id = format!("legacy.music.{i:03}");
+            let asset = resolve(&id, st(m, "file"), mix_dir)?;
             project.cues.push(Cue {
-                id: format!("legacy.music.{i:03}"),
+                id,
                 kind: CueKind::MusicBed,
                 start: at_time(start, song_end, song.is_some()),
                 duration_ms: end - start,
-                asset: st(m, "file")
-                    .map(|p| resolve(p, mix_dir))
-                    .transpose()?
-                    .flatten(),
+                asset,
                 ..Cue::default()
             });
         }
@@ -672,10 +705,8 @@ fn import_legacy(
                 continue;
             }
             let start = required_seconds(m, "time")?;
-            let asset = st(m, "clip")
-                .map(|p| resolve(p, mix_dir))
-                .transpose()?
-                .flatten();
+            let id = format!("legacy.sfx.{i:03}");
+            let asset = resolve(&id, st(m, "clip"), mix_dir)?;
             let duration_ms = if let Some(value) = m.get("end") {
                 let end = seconds(value)?;
                 end.checked_sub(start)
@@ -687,7 +718,7 @@ fn import_legacy(
                     .unwrap_or(0)
             };
             project.cues.push(Cue {
-                id: format!("legacy.sfx.{i:03}"),
+                id,
                 kind: CueKind::Sfx,
                 start: at_time(start, song_end, song.is_some()),
                 duration_ms,
@@ -838,6 +869,7 @@ fn import_legacy(
         for (i, scene) in scenes.iter().enumerate() {
             let at = st(scene, "at")
                 .ok_or_else(|| err("import_invalid_scene", "Scene requires an anchor."))?;
+            let id = format!("legacy.scene.{i:03}");
             let image = if let Some(s) = st(scene, "image") {
                 let base = tree_root.as_deref().unwrap_or(scene_dir);
                 let relative = scene_dir
@@ -852,13 +884,13 @@ fn import_legacy(
                 if let Some(path) = nearby {
                     Some(relative_path(&path, parent))
                 } else {
-                    resolve(s, scene_dir)?
+                    resolve(&id, Some(s), scene_dir)?
                 }
             } else {
                 None
             };
             project.scenes.push(Scene {
-                id: format!("legacy.scene.{i:03}"),
+                id,
                 at: legacy_scene_anchor(at, starts, song)?,
                 image,
                 characters: st(scene, "note")
@@ -971,6 +1003,12 @@ fn import_legacy(
                 }
             }
         }
+    }
+    if !unresolved_assets.is_empty() {
+        project
+            .metadata
+            .get_or_insert_with(EpisodeMetadata::default)
+            .unresolved_assets = unresolved_assets;
     }
     timeline::resolve(&project).map_err(|e| json!(e))?;
     Ok(project)
@@ -1316,37 +1354,54 @@ pub fn run(args: &[String]) -> Result<Value, Value> {
         }
     };
     let write = backup::create_or_same(&target, &bytes, !apply)?;
-    Ok(
-        json!({"ok":true,"episode_id":project.episode_id,"cues":project.cues.len(),"scenes":project.scenes.len(),"total_duration_ms":timeline.total_duration_ms,"audio_duration_ms":timeline.audio_duration_ms,"output":write}),
-    )
+    let mut result = json!({
+        "ok": true,
+        "episode_id": project.episode_id,
+        "cues": project.cues.len(),
+        "scenes": project.scenes.len(),
+        "total_duration_ms": timeline.total_duration_ms,
+        "audio_duration_ms": timeline.audio_duration_ms,
+        "output": write
+    });
+    if legacy {
+        result["unresolved_assets"] = project
+            .metadata
+            .as_ref()
+            .map_or_else(|| json!({}), |metadata| json!(metadata.unresolved_assets));
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    fn asset_path(result: AssetResolution) -> Option<String> {
+        match result {
+            AssetResolution::Path(path) => Some(path),
+            AssetResolution::Unavailable => None,
+            AssetResolution::Ambiguous(_) => panic!("unexpected ambiguity"),
+        }
+    }
     #[test]
     fn relative_assets_do_not_resolve_against_process_cwd_or_escape_root() {
         let temporary = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temporary.path()).unwrap();
         assert_eq!(
-            resolve_asset("Cargo.toml", &[&root], &root, &[])
-                .unwrap()
-                .as_deref(),
+            asset_path(resolve_asset("Cargo.toml", &[&root], &root, &[]).unwrap()).as_deref(),
             Some("Cargo.toml")
         );
         assert_eq!(
-            resolve_asset("../Cargo.toml", &[&root], &root, &[]).unwrap(),
+            asset_path(resolve_asset("../Cargo.toml", &[&root], &root, &[]).unwrap()),
             None
         );
         assert_eq!(
-            resolve_asset(r"\\server\share\sound.wav", &[&root], &root, &[]).unwrap(),
+            asset_path(resolve_asset(r"\\server\share\sound.wav", &[&root], &root, &[]).unwrap()),
             None
         );
         fs::write(root.join("Cargo.toml"), b"inside").unwrap();
         assert_eq!(
-            resolve_asset("Cargo.toml", &[&root], &root, &[])
-                .unwrap()
-                .as_deref(),
+            asset_path(resolve_asset("Cargo.toml", &[&root], &root, &[]).unwrap()).as_deref(),
             Some("Cargo.toml")
         );
     }
