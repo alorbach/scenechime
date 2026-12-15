@@ -292,6 +292,7 @@ if job.get("include_environment", False):
         "model_sha256": {file: file_hash(path / file) for file in
                          model_files + optional_files if (path / file).is_file()},
         "audio_sha256": {},
+        "decoded_pcm_sha256": {},
         "cast_prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest() if prompt else None,
         "settings": {**settings, **decoder,
                      "compute_type_actual": compute if compute in known_compute else None,
@@ -302,10 +303,14 @@ for key, audio in job["audio"].items():
     text = []
     words = []
     with open(audio, "rb") as media:
-        if environment is not None and key != job.get("mix_input_key"):
+        record_input = environment is not None and key != job.get("mix_input_key")
+        if record_input:
             environment["audio_sha256"][key] = stream_hash(media)
             media.seek(0)
-        samples = decode_audio(media, sampling_rate=sample_rate) if retry else media
+        samples = decode_audio(media, sampling_rate=sample_rate)
+        if record_input:
+            pcm = np.ascontiguousarray(samples, dtype="<f4")
+            environment["decoded_pcm_sha256"][key] = hashlib.sha256(pcm).hexdigest()
         duration = len(samples) / sample_rate if retry else 0
         source = np.pad(samples, (pad_samples, pad_samples)) if retry else samples
         segments, _ = model.transcribe(source, **decoder, initial_prompt=prompt)
@@ -316,6 +321,32 @@ for key, audio in job["audio"].items():
 output = {"lines": result, "whisper_environment": environment} if environment is not None else result
 json.dump(output, sys.stdout, ensure_ascii=True)
 "#;
+
+fn whisper_binary() -> Value {
+    let target_env = if cfg!(target_env = "musl") {
+        Some("musl")
+    } else if cfg!(target_env = "gnu") {
+        Some("gnu")
+    } else if cfg!(target_env = "msvc") {
+        Some("msvc")
+    } else {
+        None
+    };
+    let libc = if cfg!(all(target_os = "linux", target_env = "musl")) {
+        Some("musl")
+    } else if cfg!(all(target_os = "linux", target_env = "gnu")) {
+        Some("glibc")
+    } else {
+        None
+    };
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "target_env": target_env,
+        "libc": libc,
+    })
+}
 
 fn whisper_error(reason: &'static str, message: &'static str) -> Value {
     json!({"code":"qa_whisper_failed","reason":reason,"message":message})
@@ -672,17 +703,69 @@ fn transcript_artifacts(
     artifacts
 }
 
+const SPEECH_TAG_FORMS: [(&str, &str); 7] = [
+    ("sagte", "sagt"),
+    ("fragte", "fragt"),
+    ("antwortete", "antwortet"),
+    ("seufzte", "seufzt"),
+    ("flüsterte", "flüstert"),
+    ("murmelte", "murmelt"),
+    ("rief", "rif"),
+];
+
 fn reduced_speech_tag(verb: &str) -> Option<&'static str> {
-    match verb {
-        "sagte" => Some("sagt"),
-        "fragte" => Some("fragt"),
-        "antwortete" => Some("antwortet"),
-        "seufzte" => Some("seufzt"),
-        "flüsterte" => Some("flüstert"),
-        "murmelte" => Some("murmelt"),
-        "rief" => Some("rif"),
-        _ => None,
-    }
+    SPEECH_TAG_FORMS
+        .iter()
+        .find_map(|&(past, reduced)| (past == verb).then_some(reduced))
+}
+
+fn short_speech_tag(expected: &[String]) -> bool {
+    matches!(expected, [verb, _, ..] if expected.len() <= 3 && reduced_speech_tag(verb).is_some())
+}
+
+fn single_word_cast_subject(expected: &[String], project: &Project) -> bool {
+    matches!(expected, [_, subject] if project.cast.keys().any(|name| {
+        tokens(name).as_slice() == std::slice::from_ref(subject)
+    }))
+}
+
+fn concrete_speech_tag_mismatch(expected: &[String], heard: &[String], project: &Project) -> bool {
+    // A recognizable narration verb leaves usable evidence for changes to
+    // the verb or subject, including subjects outside the named cast.
+    heard.first().is_some_and(|verb| {
+        SPEECH_TAG_FORMS
+            .iter()
+            .any(|&(past, reduced)| verb == past || verb == reduced)
+    }) || project.cast.keys().any(|name| {
+        let name = tokens(name);
+        contains(heard, &name) && !contains(expected, &name)
+    }) || expected.iter().chain(heard).any(|word| {
+        matches!(
+            word.as_str(),
+            "nicht"
+                | "nie"
+                | "niemals"
+                | "nichts"
+                | "nein"
+                | "niemand"
+                | "weder"
+                | "ohne"
+                | "kein"
+                | "keine"
+                | "keinen"
+                | "keinem"
+                | "keiner"
+                | "keines"
+                | "keineswegs"
+                | "ein"
+                | "eine"
+                | "eins"
+        ) || word.chars().any(char::is_numeric)
+            || (0..20).any(|value| number(value) == *word)
+            || ["zig", "ßig", "hundert", "tausend", "million", "milliarde"]
+                .iter()
+                .any(|marker| word.contains(marker))
+    })
 }
 
 fn speech_tag_variant(expected: &[String], heard: &[String], cast_subject: bool) -> bool {
@@ -1117,6 +1200,7 @@ fn known_exception(project: &Project, cue: &Cue, code: &str) -> bool {
 }
 
 struct TranscriptEvidence {
+    heard: Vec<String>,
     score: f64,
     artifacts: Vec<&'static str>,
     matches: bool,
@@ -1138,6 +1222,14 @@ impl TranscriptEvidence {
     fn supports_script(&self) -> bool {
         self.exact_before_trailing_noise
             || (!self.is_artifact() && (self.matches || self.short_variant || self.partial_tag))
+    }
+
+    fn uncertain_tag_mismatch(&self, expected: &[String], project: &Project) -> bool {
+        !self.matches
+            && !self.short_variant
+            && !self.partial_tag
+            && !self.heard.is_empty()
+            && !concrete_speech_tag_mismatch(expected, &self.heard, project)
     }
 }
 
@@ -1273,15 +1365,12 @@ impl<'a> Line<'a> {
         if expected.is_empty() {
             return Ok(());
         }
-        let short = expected.len() <= 3
+        let short = short_speech_tag(&expected)
             && self
                 .signal
                 .as_ref()
                 .is_some_and(|signal| signal.duration_ms() <= 2000);
-        let cast_subject = short
-            && matches!(expected.as_slice(), [_, subject] if project.cast.keys().any(|name| {
-                tokens(name).as_slice() == std::slice::from_ref(subject)
-            }));
+        let cast_subject = short && single_word_cast_subject(&expected, project);
         let assess = |transcript: &Transcript, known_score| {
             let raw = tokens(&transcript.text);
             let artifacts = transcript_artifacts(script, &transcript.text, &expected, &raw);
@@ -1311,6 +1400,7 @@ impl<'a> Line<'a> {
                 exact_before_trailing_noise,
                 short_variant: short && speech_tag_variant(&expected, &heard, cast_subject),
                 partial_tag: cast_subject && partial_speech_tag(&expected, &heard),
+                heard,
             })
         };
 
@@ -1380,6 +1470,25 @@ impl<'a> Line<'a> {
             } else if first.short_variant && second.is_none_or(|evidence| evidence.short_variant) {
                 self.findings.remove("transcript_mismatch");
                 self.findings.insert("short_line_variation", "warn");
+            } else if let Some(alternate) = second.filter(|_| short) {
+                let first_uncertain = first.uncertain_tag_mismatch(&expected, project);
+                let alternate_uncertain = alternate.uncertain_tag_mismatch(&expected, project);
+                let conflict = character_similarity(&first.heard, &alternate.heard);
+                if ((first.short_variant && alternate_uncertain)
+                    || (alternate.short_variant && first_uncertain))
+                    && conflict.is_some_and(|score| score <= 0.6)
+                {
+                    self.findings.remove("transcript_mismatch");
+                    self.findings.insert("transcription_disagreement", "warn");
+                } else if first_uncertain
+                    && alternate_uncertain
+                    && first.score < 0.6
+                    && alternate.score < 0.6
+                    && conflict.is_some_and(|score| score < 0.5)
+                {
+                    self.findings.remove("transcript_mismatch");
+                    self.findings.insert("transcription_unreliable", "fail");
+                }
             }
         }
         Ok(())
@@ -1784,6 +1893,14 @@ fn qa(args: &[String]) -> Result<Value, Value> {
                 if !transcript_artifacts(script, &first.text, &expected, &raw).is_empty()
                     || heard.is_empty()
                     || scores(&expected, &heard, &cmp).2 < 0.9
+                    || (line.cue.duration_ms <= 2000
+                        && short_speech_tag(&expected)
+                        && expected != heard
+                        && speech_tag_variant(
+                            &expected,
+                            &heard,
+                            single_word_cast_subject(&expected, &project),
+                        ))
                 {
                     retry_audio.insert(line.cue.id.clone(), path.clone());
                 }
@@ -1847,6 +1964,7 @@ fn qa(args: &[String]) -> Result<Value, Value> {
     let mut full = json!({"schema_version":1,"episode_id":project.episode_id,
         "passed":passed,"counts":counts,"lines":reports,"mix":mixed});
     if let Some(mut environment) = whisper_environment {
+        environment["binary"] = whisper_binary();
         environment["settings"]["verify_all"] = json!(verify_all);
         full["whisper_environment"] = environment;
     }
@@ -2003,6 +2121,29 @@ pub fn run(args: &[String]) -> Result<Value, Value> {
 #[cfg(test)]
 mod whisper_tests {
     use super::*;
+
+    #[test]
+    fn whisper_report_identifies_scenechime_build_target() {
+        let binary = whisper_binary();
+        assert_eq!(binary["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(binary["os"], std::env::consts::OS);
+        assert_eq!(binary["arch"], std::env::consts::ARCH);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            assert_eq!(binary["target_env"], "gnu");
+            assert_eq!(binary["libc"], "glibc");
+        }
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
+        {
+            assert_eq!(binary["target_env"], "musl");
+            assert_eq!(binary["libc"], "musl");
+        }
+        #[cfg(target_env = "msvc")]
+        {
+            assert_eq!(binary["target_env"], "msvc");
+            assert!(binary["libc"].is_null());
+        }
+    }
 
     #[test]
     fn whisper_diagnoses_missing_packages_and_incompatible_pyav() {

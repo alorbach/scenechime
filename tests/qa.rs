@@ -520,6 +520,94 @@ fn short_lines_distinguish_minor_variation_artifacts_and_real_mismatches() {
             1000,
             "warn",
         ),
+        (
+            "minor_then_conflict",
+            "seufzte er.",
+            "SEUFZT'S DER",
+            "SÖWTZ.DE",
+            1000,
+            "warn",
+        ),
+        (
+            "conflict_then_minor",
+            "seufzte er.",
+            "SÖWTZTE ER",
+            "SEUFZT'S DER",
+            1000,
+            "warn",
+        ),
+        (
+            "minor_then_close_conflict",
+            "seufzte er.",
+            "SEUFZT'S DER",
+            "SÖWTZTE ER",
+            1000,
+            "warn",
+        ),
+        (
+            "two_unreliable_passes",
+            "seufzte er.",
+            "und SEJA.",
+            "SÖWTZ.DE",
+            1000,
+            "fail",
+        ),
+        (
+            "two_unreliable_passes_reversed",
+            "seufzte er.",
+            "SÖWTZ.DE",
+            "und SEJA.",
+            1000,
+            "fail",
+        ),
+        (
+            "agreeing_wrong_text",
+            "seufzte er.",
+            "und SEJA.",
+            "und SEJAH.",
+            1000,
+            "fail",
+        ),
+        (
+            "conflict_with_wrong_cast_name",
+            "rief Ronja.",
+            "RIFRONJA",
+            "ruf Alvar.",
+            1000,
+            "fail",
+        ),
+        (
+            "conflict_with_wrong_unknown_name",
+            "rief Ronja.",
+            "rief Leon.",
+            "RIFRONJA",
+            1000,
+            "fail",
+        ),
+        (
+            "conflict_with_negation",
+            "seufzte er.",
+            "SEUFZT'S DER",
+            "niemand",
+            1000,
+            "fail",
+        ),
+        (
+            "conflict_with_digit",
+            "rief Ronja.",
+            "RIFRONJA",
+            "12 Ronja.",
+            1000,
+            "fail",
+        ),
+        (
+            "long_conflict",
+            "seufzte er.",
+            "SEUFZT'S DER",
+            "SÖWTZTE ER",
+            3000,
+            "fail",
+        ),
     ];
     let cues: Vec<Value> = cases
         .iter()
@@ -567,6 +655,39 @@ fn short_lines_distinguish_minor_variation_artifacts_and_real_mismatches() {
         assert_eq!(line["state"], state, "{id}: {line}");
         assert_eq!(line["hypothesis"], heard, "{id}");
         assert_eq!(line["second_hypothesis"], alternate, "{id}");
+    }
+    let assert_finding = |id, code, retake| {
+        let line = lines.iter().find(|line| line["cue_id"] == id).unwrap();
+        assert_eq!(line["retake_suggested"], retake, "{id}: {line}");
+        assert!(
+            line["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|finding| finding["code"] == code),
+            "{id}: {line}"
+        );
+    };
+    for id in [
+        "minor_then_conflict",
+        "conflict_then_minor",
+        "minor_then_close_conflict",
+    ] {
+        assert_finding(id, "transcription_disagreement", false);
+    }
+    for id in ["two_unreliable_passes", "two_unreliable_passes_reversed"] {
+        assert_finding(id, "transcription_unreliable", false);
+    }
+    for id in [
+        "058",
+        "agreeing_wrong_text",
+        "conflict_with_wrong_cast_name",
+        "conflict_with_wrong_unknown_name",
+        "conflict_with_negation",
+        "conflict_with_digit",
+        "long_conflict",
+    ] {
+        assert_finding(id, "transcript_mismatch", true);
     }
     let partial = lines.iter().find(|line| line["cue_id"] == "041").unwrap();
     let findings = partial["findings"].as_array().unwrap();

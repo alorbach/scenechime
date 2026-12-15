@@ -29,6 +29,7 @@ fn whisper_uses_stable_settings_for_normal_and_padded_passes() {
 import io
 import importlib.metadata
 import json
+import struct
 import sys
 import types
 from pathlib import Path
@@ -49,6 +50,21 @@ def version(name):
 
 importlib.metadata.version = version
 
+decoded = [1.0] * 16000
+decode_calls = []
+
+def decode_audio(media, sampling_rate):
+    assert media.tell() == 0
+    assert media.read() == b"abc"
+    assert sampling_rate == 16000
+    decode_calls.append(media.name)
+    return decoded
+
+def ascontiguousarray(samples, dtype):
+    assert samples is decoded
+    assert dtype == "<f4"
+    return struct.pack("<16000f", *samples)
+
 class Model:
     def __init__(self, path, **options):
         assert path == str(root)
@@ -60,9 +76,9 @@ class Model:
                            "word_timestamps": True, "condition_on_previous_text": False,
                            "initial_prompt": "Ada", "vad_filter": False}, options
         if retry:
-            assert source == [0] * 8000 + [1] * 16000 + [0] * 8000
+            assert source == [0] * 8000 + decoded + [0] * 8000
         else:
-            assert source.read() == b"abc"
+            assert source is decoded
         word = types.SimpleNamespace(word="Hallo", start=0.6 if retry else 0.1,
                                      end=0.9 if retry else 0.4)
         return [types.SimpleNamespace(text="Hallo", words=[word])], None
@@ -70,11 +86,13 @@ class Model:
 whisper = types.ModuleType("faster_whisper")
 whisper.WhisperModel = Model
 audio = types.ModuleType("faster_whisper.audio")
-audio.decode_audio = lambda f, sampling_rate: [1] * sampling_rate
+audio.decode_audio = decode_audio
 numpy = types.ModuleType("numpy")
 numpy.pad = lambda samples, padding: [0] * padding[0] + samples + [0] * padding[1]
+numpy.ascontiguousarray = ascontiguousarray
 sys.modules.update({"faster_whisper": whisper, "faster_whisper.audio": audio, "numpy": numpy})
 exec(sys.argv[1])
+assert len(decode_calls) == 2, decode_calls
 "#;
     for (retry, include_environment) in [("false", "true"), ("false", "false"), ("true", "false")] {
         let output = Command::new("python3")
@@ -116,6 +134,11 @@ exec(sys.argv[1])
                 environment["audio_sha256"],
                 serde_json::json!({"line":
                     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"})
+            );
+            assert_eq!(
+                environment["decoded_pcm_sha256"],
+                serde_json::json!({"line":
+                    "41a634582c6dbdc06a1ae77067ea1a5a07b592f34553cc428e3e85f72509a32e"})
             );
             assert_eq!(
                 environment["cast_prompt_sha256"].as_str().unwrap().len(),

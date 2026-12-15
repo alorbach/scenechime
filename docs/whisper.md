@@ -10,10 +10,18 @@ results, and an ambiguous recording still needs listening review.
 A local model run records `whisper_environment` in saved QA reports and
 `--details` output. Compare the Python and package versions, operating system,
 CPU architecture, decoding settings, and SHA-256 hashes of the model weights
-and tokenizer files before comparing transcripts. The `audio_sha256` map records
-the hash of each speech file used in the initial pass by cue ID. The report
-also records whether `--verify-all` was enabled, along with a hash of the cast
-prompt and the CTranslate2 compute type when available. On
+and tokenizer files before comparing transcripts. The `binary` section records
+SceneChime's package version and Rust target metadata, including the target OS,
+architecture, target environment and Linux libc when known. Different builds can
+share these values. To identify a specific executable, compare its checksum
+separately. The report does not include the Rust compiler version.
+The `audio_sha256` map records the encoded speech file
+hash by cue ID. Compare `decoded_pcm_sha256` to check whether PyAV produced the
+same 16 kHz mono samples. It hashes the little-endian 32-bit floating-point
+representation of the samples passed to Whisper in the initial pass, before
+any retry padding. Both maps cover speech clips and exclude the episode mix.
+The report also records whether `--verify-all` was enabled, along with a hash
+of the cast prompt and the CTranslate2 compute type when available. On
 Linux it records a fixed set of relevant instruction flags common to the
 processors listed in `/proc/cpuinfo`. A null value means the information could
 not be collected. The report omits local paths, hostnames, raw system
