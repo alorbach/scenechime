@@ -1,0 +1,30 @@
+docs/qa.md
+  s_08c3a4a5b483bf::t_8e1c68d1721f0f 7,30
+  s_08c3a4a5b483bf::t_f61cafa49fd1a5 31
+tests/whisper_settings.rs
+  s_08c3a4a5b483bf::t_8e1c68d1721f0f 32,53-67,79,81,89,92,95,138-141
+  s_08c3a4a5b483bf::t_61febe4d396809 142
+src/qa.rs
+  s_08c3a4a5b483bf::t_8e1c68d1721f0f 295,306-307,310-313,325-350,706-715,717-768,1203,1226-1233,1368,1373,1403,1473-1491,1896-1903,1967,2125-2146
+  s_08c3a4a5b483bf::t_00f6c532efab96 2147
+tests/qa.rs
+  s_08c3a4a5b483bf::t_8e1c68d1721f0f 523-610,659-691
+docs/whisper.md
+  s_08c3a4a5b483bf::t_8e1c68d1721f0f 13-24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5bb0d60ac1f4ab2a021f7182a692fd76ab4846ec",
+  "prompts": {},
+  "sessions": {
+    "s_08c3a4a5b483bf": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a275a6-1b0e-73a0-9e10-7b0794740ea3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    }
+  }
+}
