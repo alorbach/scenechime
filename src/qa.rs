@@ -212,6 +212,8 @@ import json
 import sys
 from pathlib import Path
 from faster_whisper import WhisperModel
+from faster_whisper.audio import decode_audio
+import numpy as np
 
 job = json.load(sys.stdin)
 path = Path(job["model"])
@@ -222,10 +224,14 @@ for key, audio in job["audio"].items():
     text = []
     words = []
     with open(audio, "rb") as media:
-        segments, _ = model.transcribe(media, language="de", word_timestamps=True, condition_on_previous_text=False)
+        retry = job.get("retry", False)
+        samples = decode_audio(media, sampling_rate=16000) if retry else media
+        duration = len(samples) / 16000 if retry else 0
+        source = np.pad(samples, (8000, 8000)) if retry else samples
+        segments, _ = model.transcribe(source, language="de", word_timestamps=True, condition_on_previous_text=False, initial_prompt=job.get("cast_prompt") or None, vad_filter=False)
         for segment in segments:
             text.append(segment.text)
-            words.extend({"word": w.word, "start": w.start, "end": w.end} for w in segment.words or [])
+            words.extend({"word": w.word, "start": max(0.0, min(duration, w.start - 0.5)) if retry else w.start, "end": max(0.0, min(duration, w.end - 0.5)) if retry else w.end} for w in segment.words or [] if not retry or (w.end > 0.5 and w.start < duration + 0.5))
     result[key] = {"text": " ".join(text).strip(), "words": words}
 json.dump(result, sys.stdout, ensure_ascii=True)
 "#;
@@ -234,6 +240,8 @@ fn whisper(
     model: &str,
     device: &str,
     audio: &BTreeMap<String, PathBuf>,
+    cast_prompt: &str,
+    retry: bool,
 ) -> Result<BTreeMap<String, Transcript>, Value> {
     if audio.is_empty() {
         return Ok(BTreeMap::new());
@@ -242,7 +250,7 @@ fn whisper(
     for file in ["model.bin", "config.json", "tokenizer.json"] {
         local(&model.join(file), true)?;
     }
-    let request = json!({"model":model,"device":device,"audio":audio}).to_string();
+    let request = json!({"model":model,"device":device,"audio":audio,"cast_prompt":cast_prompt,"retry":retry}).to_string();
     let python = if cfg!(windows) { "python" } else { "python3" };
     let failed = || {
         error(
@@ -339,7 +347,8 @@ fn number(n: u32) -> String {
 }
 
 fn tokens(text: &str) -> Vec<String> {
-    text.to_lowercase()
+    let words: Vec<String> = text
+        .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|part| !part.is_empty())
         .map(|part| {
@@ -348,7 +357,34 @@ fn tokens(text: &str) -> Vec<String> {
                 .filter(|n| *n <= 999_999)
                 .map_or_else(|| part.to_owned(), number)
         })
-        .collect()
+        .collect();
+    let mut out = Vec::new();
+    for word in words {
+        // Normalize the German numeric adverb only when its prefix is an
+        // actual number, so ordinary words ending in "mal" stay intact.
+        if let Some(prefix) = word.strip_suffix("mal") {
+            if let Ok(value) = prefix.parse::<u32>() {
+                if value <= 999_999 {
+                    out.push(number(value));
+                    out.push("mal".into());
+                    continue;
+                }
+            }
+            if (0..=999).any(|n| number(n) == prefix) {
+                out.push(prefix.to_string());
+                out.push("mal".into());
+                continue;
+            }
+        }
+        out.push(word);
+    }
+    out
+}
+
+fn is_latin_letter(c: char) -> bool {
+    c.is_ascii_alphabetic()
+        || ('\u{00c0}'..='\u{024f}').contains(&c)
+        || ('\u{1e00}'..='\u{1eff}').contains(&c)
 }
 
 #[derive(Default)]
@@ -633,7 +669,10 @@ impl Signal {
         if self.clipped >= 3 {
             findings.push(("possible_clipping", "warn"));
         }
-        if self.high_windows >= 3 && self.high_windows * 8 >= self.voiced_windows {
+        if self.duration_ms() >= 1500
+            && self.high_windows >= 3
+            && self.high_windows * 8 >= self.voiced_windows
+        {
             findings.push(("possible_hiss", "warn"));
         }
         if self.noise_windows >= 25
@@ -646,7 +685,7 @@ impl Signal {
             findings.push(("unusual_silence", "warn"));
         }
         if declared != 0 && self.duration_ms().abs_diff(declared) >= (declared / 5).max(400) {
-            findings.push(("duration_outlier", "warn"));
+            findings.push(("duration_outlier", "info"));
         }
         findings
     }
@@ -795,6 +834,18 @@ impl<'a> Line<'a> {
             return Ok(());
         };
 
+        let script_is_latin = expected
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .all(is_latin_letter);
+        if script_is_latin
+            && found
+                .text
+                .chars()
+                .any(|c| c.is_alphabetic() && !is_latin_letter(c))
+        {
+            self.findings.insert("non_latin_transcript", "warn");
+        }
         let expected = tokens(expected);
         if expected.is_empty() {
             self.findings.insert("script_text_missing", "fail");
@@ -813,7 +864,7 @@ impl<'a> Line<'a> {
         self.alias_count = alias_count;
         if score < minimum || heard.is_empty() {
             self.findings.insert("transcript_mismatch", "fail");
-        } else if cmp.edits != 0 {
+        } else if cmp.edits != 0 && char_score != Some(1.0) {
             self.findings.insert("transcript_variation", "warn");
         }
         if heard.len() >= 2
@@ -860,7 +911,7 @@ impl<'a> Line<'a> {
         };
         let state = if active.iter().any(|(_, severity)| **severity == "fail") {
             "fail"
-        } else if active.is_empty() {
+        } else if active.iter().all(|(_, severity)| **severity == "info") {
             "ok"
         } else {
             "warn"
@@ -903,7 +954,7 @@ fn add_loudness_findings(lines: &mut [Line<'_>]) {
                 && signal.voiced_windows > 0
                 && (signal.rms() - values[values.len() / 2]).abs() > 8.0
             {
-                line.findings.insert("loudness_outlier", "warn");
+                line.findings.insert("loudness_outlier", "info");
             }
         }
     }
@@ -1136,6 +1187,8 @@ fn qa(args: &[String]) -> Result<Value, Value> {
             model.unwrap(),
             options.get("--device").unwrap_or("cpu"),
             &audio,
+            &project.cast.keys().cloned().collect::<Vec<_>>().join(", "),
+            false,
         )?
     };
     let mixed = if mix_audio.is_some() {
@@ -1150,15 +1203,69 @@ fn qa(args: &[String]) -> Result<Value, Value> {
     } else {
         None
     };
-    let second = options
+    let mut second = options
         .get("--second-transcripts")
         .map(|path| transcripts(read_data(Path::new(path))?))
         .transpose()?
         .unwrap_or_default();
+    // Retry only suspicious speech for a local model. Explicit second opinions
+    // take priority and are never replaced with an automatic result.
+    if let Some(model) = model.filter(|_| fixture.is_none()) {
+        let mut retry_audio = BTreeMap::new();
+        for line in &lines {
+            let find = |data: &BTreeMap<String, Transcript>| {
+                data.get(&line.cue.id)
+                    .or_else(|| data.get(line_id(line.cue)))
+                    .or_else(|| {
+                        line_id(line.cue)
+                            .strip_prefix("line:")
+                            .and_then(|id| data.get(id))
+                    })
+                    .cloned()
+            };
+            if find(&second).is_some() {
+                continue;
+            }
+            if let (Some(first), Some(script), Some(path)) = (
+                find(&primary),
+                line.cue.text.as_deref(),
+                line.audio.as_ref(),
+            ) {
+                let expected = tokens(script);
+                let (heard, _) = aliases.apply(&tokens(&first.text));
+                let cmp = compare(&expected, &heard)?;
+                let artifact = script
+                    .chars()
+                    .filter(|c| c.is_alphabetic())
+                    .all(is_latin_letter)
+                    && first
+                        .text
+                        .chars()
+                        .any(|c| c.is_alphabetic() && !is_latin_letter(c));
+                if artifact || heard.is_empty() || scores(&expected, &heard, &cmp).2 < 0.9 {
+                    retry_audio.insert(line.cue.id.clone(), path.clone());
+                }
+            }
+        }
+        if !retry_audio.is_empty() {
+            second.extend(whisper(
+                model,
+                options.get("--device").unwrap_or("cpu"),
+                &retry_audio,
+                &project.cast.keys().cloned().collect::<Vec<_>>().join(", "),
+                true,
+            )?);
+        }
+    }
     for line in &mut lines {
         let candidate = |data: &BTreeMap<String, Transcript>| {
             data.get(&line.cue.id)
                 .or_else(|| data.get(line_id(line.cue)))
+                .or_else(|| {
+                    line_id(line.cue)
+                        .strip_prefix("line:")
+                        .and_then(|id| data.get(id))
+                })
                 .cloned()
         };
         line.hypothesis = candidate(&primary);
@@ -1252,6 +1359,7 @@ fn align(args: &[String]) -> Result<Value, Value> {
         &["--apply", "--dry-run"],
     )?;
     let (format, original, mut project) = project(path)?;
+    let cast_prompt = project.cast.keys().cloned().collect::<Vec<_>>().join(", ");
     let cue = project
         .cues
         .iter_mut()
@@ -1278,9 +1386,15 @@ fn align(args: &[String]) -> Result<Value, Value> {
         (Some(file), None) => transcript(read_data(Path::new(file))?)?,
         (None, Some(model)) => {
             let inputs = BTreeMap::from([(cue.id.clone(), asset(path, cue)?)]);
-            whisper(model, options.get("--device").unwrap_or("cpu"), &inputs)?
-                .remove(&cue.id)
-                .ok_or_else(|| error("qa_whisper_failed", "A transcript was not returned."))?
+            whisper(
+                model,
+                options.get("--device").unwrap_or("cpu"),
+                &inputs,
+                &cast_prompt,
+                false,
+            )?
+            .remove(&cue.id)
+            .ok_or_else(|| error("qa_whisper_failed", "A transcript was not returned."))?
         }
         _ => return Err(usage()),
     };

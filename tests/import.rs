@@ -72,7 +72,7 @@ fn legacy_timing_scenes_and_missing_media_remain_visible() {
             .contains("no text in pictures")
     );
     let time = resolve(&project).unwrap();
-    assert_eq!(time.scenes[0].start_ms, 9000);
+    assert_eq!(time.scenes[0].start_ms, 8650);
     assert_eq!(project.scenes[0].image.as_deref(), Some("images/a.png"));
     assert_eq!(
         project

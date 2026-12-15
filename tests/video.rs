@@ -21,6 +21,7 @@ fn ffmpeg(args: &[&str], directory: &Path) {
 fn cli(directory: &Path, args: &[&str], success: bool) -> Value {
     let output = Command::new(BIN)
         .current_dir(directory)
+        .env("SCENECHIME_LOCK_DIR", directory.join("render-locks"))
         .args(args)
         .output()
         .unwrap();
@@ -136,6 +137,72 @@ fn render_and_verify_spotify_profile() {
         true,
     );
     assert_eq!(verified, report["verification"]);
+}
+
+#[test]
+#[ignore = "requires ffmpeg with libx264 and libass, and ffprobe"]
+fn imported_scene_transition_is_centered_on_its_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path());
+    let path = dir.path().join("episode.json");
+    let mut project: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    project["scenes"][0]["id"] = json!("legacy.scene.000");
+    project["scenes"][1]["id"] = json!("legacy.scene.001");
+    fs::write(&path, project.to_string()).unwrap();
+    cli(
+        dir.path(),
+        &["render-video", "episode.json", "--audio", "mix.wav"],
+        true,
+    );
+    let report: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("fixture-spotify.report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["scenes"][1]["start_frame"], 36);
+    assert_eq!(report["scenes"][1]["transition_start_frame"], 27);
+    assert_eq!(report["scenes"][1]["transition_frames"], 18);
+    let pixel = |position: &str| {
+        let output = Command::new("ffmpeg")
+            .current_dir(dir.path())
+            .args([
+                "-v",
+                "error",
+                "-ss",
+                position,
+                "-i",
+                "fixture-spotify.mp4",
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=1:1",
+                "-threads",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout.len(), 3);
+        output.stdout
+    };
+    let before = pixel("0.900");
+    let middle = pixel("1.200");
+    let after = pixel("1.500");
+    assert!(
+        before[0] > middle[0] && middle[0] > after[0],
+        "{before:?} {middle:?} {after:?}"
+    );
+    assert!(
+        before[2] < middle[2] && middle[2] < after[2],
+        "{before:?} {middle:?} {after:?}"
+    );
 }
 
 #[test]

@@ -65,14 +65,57 @@ fn collect_files(root: &Path) -> Result<Vec<PathBuf>, Value> {
                     continue;
                 }
                 pending.push((entry.path(), depth + 1));
-            } else if ty.is_file() {
+            } else if ty.is_file() || ty.is_symlink() {
                 files.push(entry.path());
             }
         }
     }
-    files.sort();
+    files.sort_unstable();
     Ok(files)
 }
+
+fn symlink_rejected(path: &Path, directory: bool) -> Value {
+    let guidance = if directory {
+        "Pass the real directory path."
+    } else {
+        "Pass the real path, or use a regular copy or hardlink for the file."
+    };
+    err(
+        "import_symlink_rejected",
+        format!("{} is a symlink. {guidance}", path.display()),
+    )
+}
+
+fn check_input(path: &Path, directory: bool) -> Result<(), Value> {
+    let name = path.display();
+    let info = fs::symlink_metadata(path).map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            "import_file_missing"
+        } else {
+            "import_read_failed"
+        };
+        err(code, format!("{name}: {e}"))
+    })?;
+    if info.file_type().is_symlink() {
+        return Err(symlink_rejected(path, directory));
+    }
+    if (directory && !info.is_dir()) || (!directory && !info.is_file()) {
+        return Err(err(
+            "import_invalid_source",
+            format!(
+                "{name} is not a regular {}.",
+                if directory { "directory" } else { "file" }
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn explicit_source(path: &Path, directory: bool) -> Result<PathBuf, Value> {
+    check_input(path, directory)?;
+    fs::canonicalize(path).map_err(|e| err("import_read_failed", e))
+}
+
 fn unique_named(files: &[PathBuf], name: &str) -> Result<PathBuf, Value> {
     let found: Vec<_> = files
         .iter()
@@ -109,52 +152,74 @@ fn relative_path(target: &Path, parent: &Path) -> String {
     }
     out.to_string_lossy().replace('\\', "/")
 }
-fn safe_relative_file(root: &Path, relative: &Path) -> Option<PathBuf> {
+fn media_file(root: &Path, candidate: &Path) -> Result<Option<PathBuf>, Value> {
     let mut path = root.to_path_buf();
-    for component in relative.components() {
-        match component {
-            Component::Normal(part) => {
-                path.push(part);
-                let meta = fs::symlink_metadata(&path).ok()?;
-                if meta.file_type().is_symlink() {
-                    return None;
-                }
+    for component in candidate.components() {
+        path.push(component.as_os_str());
+        if matches!(component, Component::Normal(_)) {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                return Ok(None);
+            };
+            if meta.file_type().is_symlink() {
+                return Err(symlink_rejected(&path, path != root.join(candidate)));
             }
-            Component::CurDir => {}
-            _ => return None,
         }
     }
-    if !path.is_file() {
-        return None;
+    if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        return Ok(None);
     }
-    let canonical = fs::canonicalize(path).ok()?;
-    canonical.starts_with(root).then_some(canonical)
+    Ok(fs::canonicalize(path).ok())
 }
-fn resolve_asset(raw: &str, root: &Path, parent: &Path, files: &[PathBuf]) -> Option<String> {
-    if raw.trim().is_empty() {
-        return None;
+
+fn safe_relative_file(root: &Path, relative: &Path) -> Result<Option<PathBuf>, Value> {
+    if !relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+    {
+        return Ok(None);
     }
+    Ok(media_file(root, relative)?.filter(|path| path.starts_with(root)))
+}
+
+fn resolve_asset(
+    raw: &str,
+    roots: &[&Path],
+    parent: &Path,
+    files: &[PathBuf],
+) -> Result<Option<String>, Value> {
     let normalized = raw.replace('\\', "/");
     // Legacy projects may include absolute paths from another host. Do not query
     // UNC shares or permit parent traversal while considering those paths.
     if normalized.starts_with("//")
         && !(normalized.starts_with("//?/") && normalized.as_bytes().get(5) == Some(&b':'))
     {
-        return None;
+        return Ok(None);
     }
     if normalized.split('/').any(|part| part == "..") {
-        return None;
+        return Ok(None);
     }
     let parts: Vec<_> = normalized.split('/').filter(|s| !s.is_empty()).collect();
-    let basename = *parts.last()?;
+    let Some(basename) = parts.last().copied() else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty()
+        || !matches!(
+            Path::new(basename).components().next(),
+            Some(Component::Normal(_))
+        )
+    {
+        return Ok(None);
+    }
     let direct = Path::new(raw);
     if direct.is_absolute() {
-        if direct.is_file() {
-            return Some(relative_path(&fs::canonicalize(direct).ok()?, parent));
+        if let Some(path) = media_file(Path::new(""), direct)? {
+            return Ok(Some(relative_path(&path, parent)));
         }
     } else if !normalized.starts_with('/') {
-        if let Some(joined) = safe_relative_file(root, Path::new(&normalized)) {
-            return Some(relative_path(&joined, parent));
+        for root in roots {
+            if let Some(path) = safe_relative_file(root, Path::new(&normalized))? {
+                return Ok(Some(relative_path(&path, parent)));
+            }
         }
     }
     let mut candidates: Vec<_> = files
@@ -181,10 +246,16 @@ fn resolve_asset(raw: &str, root: &Path, parent: &Path, files: &[PathBuf]) -> Op
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
     if let Some((score, first)) = candidates.first() {
         if candidates.get(1).is_none_or(|(other, _)| other < score) {
-            return Some(relative_path(first, parent));
+            if let Some(path) = media_file(Path::new(""), first)? {
+                return Ok(Some(relative_path(&path, parent)));
+            }
         }
     }
-    Some(basename.to_owned())
+    let fallback = parent.join(basename);
+    if fs::symlink_metadata(&fallback).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(symlink_rejected(&fallback, false));
+    }
+    Ok(Some(basename.to_owned()))
 }
 fn at_time(ms: u64, song_end: u64, has_song: bool) -> Anchor {
     if has_song && ms >= song_end {
@@ -244,16 +315,94 @@ fn timestamp(s: &str) -> Option<u64> {
         .checked_add(m * 60000)?
         .checked_add((n * 1000.0).round() as u64)
 }
-fn import_legacy(root: &Path, parent: &Path) -> Result<Project, Value> {
-    let root = fs::canonicalize(root).map_err(|e| err("import_read_failed", e))?;
-    let files = collect_files(&root)?;
-    let manifest = read_json(&unique_named(&files, "manifest.json")?)?;
-    let mix = read_json(&unique_named(&files, "mix_meta.json")?)?;
+
+fn legacy_scene_time(text: &str) -> Result<u64, Value> {
+    let value = text.trim().parse::<f64>().map_err(|_| {
+        err(
+            "import_invalid_scene",
+            "Expected a number of seconds in the legacy scene anchor.",
+        )
+    })?;
+    seconds(&json!(value))
+}
+
+fn legacy_scene_anchor(
+    text: &str,
+    line_starts: &serde_json::Map<String, Value>,
+    song: Option<(u64, u64)>,
+) -> Result<SceneAnchor, Value> {
+    const LINE_LEAD_MS: i64 = 350;
+    const SONG_LEAD_MS: i64 = 600;
+    let text = text.trim();
+    let relative = |cue: &str, base_ms: u64, offset_ms: i64| {
+        let earliest = i64::try_from(base_ms).map_or(i64::MIN, |ms| -ms);
+        SceneAnchor::Full(Anchor::CueStart {
+            cue: cue.into(),
+            offset_ms: offset_ms.max(earliest),
+        })
+    };
+    if let Some(at) = text.strip_prefix("t:") {
+        return Ok(SceneAnchor::Full(Anchor::Absolute {
+            at_ms: legacy_scene_time(at)?,
+        }));
+    }
+    if let Some(start) = text
+        .strip_prefix("line:")
+        .and_then(|id| line_starts.get(id))
+    {
+        return Ok(relative(text, seconds(start)?, -LINE_LEAD_MS));
+    }
+    if let Some((start, _)) = song {
+        if text == "song" {
+            return Ok(relative("song", start, -SONG_LEAD_MS));
+        }
+        if let Some(at) = text.strip_prefix("song+") {
+            let offset = i64::try_from(legacy_scene_time(at)?)
+                .map_err(|_| err("import_invalid_time", "Scene offset too large."))?;
+            return Ok(relative("song", start, offset - SONG_LEAD_MS));
+        }
+    }
+    Ok(SceneAnchor::Shorthand(text.into()))
+}
+
+#[derive(Default)]
+struct LegacyOptions {
+    manifest: Option<PathBuf>,
+    mix_meta: Option<PathBuf>,
+    scenes: Option<PathBuf>,
+    srt: Option<PathBuf>,
+    assets_root: Option<PathBuf>,
+    episode_id: Option<String>,
+}
+
+fn import_legacy(
+    root: Option<&Path>,
+    options: LegacyOptions,
+    parent: &Path,
+) -> Result<Project, Value> {
+    let tree_root = root.map(|path| explicit_source(path, true)).transpose()?;
+    let mut paths = if let Some(root) = &tree_root {
+        collect_files(root)?
+    } else {
+        Vec::new()
+    };
+    let choose = |passed: Option<PathBuf>, name: &str| match passed {
+        Some(path) => explicit_source(&path, false),
+        None => {
+            let path = unique_named(&paths, name)?;
+            check_input(&path, false)?;
+            Ok(path)
+        }
+    };
+    let manifest_path = choose(options.manifest, "manifest.json")?;
+    let mix_path = choose(options.mix_meta, "mix_meta.json")?;
+    let manifest = read_json(&manifest_path)?;
+    let mix = read_json(&mix_path)?;
     let chapter = manifest.get("chapter").and_then(Value::as_u64);
     let preferred_scene = chapter
         .and_then(|number| {
             let dir = format!("folge-{number:02}");
-            files.iter().find(|p| {
+            paths.iter().find(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|s| s.eq_ignore_ascii_case("scenes.json"))
@@ -269,9 +418,38 @@ fn import_legacy(root: &Path, parent: &Path) -> Result<Project, Value> {
             })
         })
         .cloned();
-    let scene_file = match preferred_scene {
-        Some(p) => p,
-        None => unique_named(&files, "scenes.json")?,
+    let scene_file = choose(options.scenes.or(preferred_scene), "scenes.json")?;
+    let manifest_dir = manifest_path
+        .parent()
+        .expect("canonical source has a parent");
+    let mix_dir = mix_path.parent().expect("canonical source has a parent");
+    let scene_dir = scene_file.parent().expect("canonical source has a parent");
+    let assets_root = options
+        .assets_root
+        .map(|path| explicit_source(&path, true))
+        .transpose()?;
+    if tree_root.is_none() {
+        let mut roots = vec![manifest_dir, mix_dir, scene_dir];
+        roots.extend(assets_root.as_deref());
+        roots.sort_unstable();
+        roots.dedup();
+        // A nested source directory may be deeper than the scanner's depth
+        // limit from the asset root, so scan each explicit source directory.
+        for root in roots {
+            paths.extend(collect_files(root)?);
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    let resolve = |value: &str, source: &Path| {
+        let base = tree_root.as_deref().unwrap_or(source);
+        // A relative path specified beside a source takes precedence. The
+        // shared asset root is the second exact lookup in explicit mode.
+        let mut roots = vec![base];
+        if let Some(root) = assets_root.as_deref() {
+            roots.push(root);
+        }
+        resolve_asset(value, &roots, parent, &paths)
     };
     let scene_data = read_json(&scene_file)?;
     let starts = mix
@@ -292,7 +470,13 @@ fn import_legacy(root: &Path, parent: &Path) -> Result<Project, Value> {
         .unwrap_or(0);
     let mut project = Project {
         schema_version: 2,
-        episode_id: episode_id(&root),
+        episode_id: options.episode_id.unwrap_or_else(|| {
+            if let Some(root) = &tree_root {
+                episode_id(root)
+            } else {
+                chapter.map_or_else(|| episode_id(scene_dir), |n| format!("folge-{n:02}"))
+            }
+        }),
         render_profile: Some("spotify".into()),
         variants: vec!["mit-musik".into(), "ohne-musik".into()],
         ..Project::default()
@@ -395,7 +579,7 @@ fn import_legacy(root: &Path, parent: &Path) -> Result<Project, Value> {
             .and_then(|a| a.first())
             .and_then(Value::as_f64);
         let raw = st(event, "file_mp3").or_else(|| st(event, "file"));
-        let asset = raw.and_then(|p| resolve_asset(p, &root, parent, &files));
+        let asset = raw.map(|p| resolve(p, manifest_dir)).transpose()?.flatten();
         let duration_ms = asset
             .as_ref()
             .and_then(|p| crate::probe::duration_ms(&parent.join(p)).ok())
@@ -421,7 +605,10 @@ fn import_legacy(root: &Path, parent: &Path) -> Result<Project, Value> {
             kind: CueKind::Song,
             start: Anchor::Absolute { at_ms: start },
             duration_ms: end - start,
-            asset: st(&mix, "day_song").and_then(|p| resolve_asset(p, &root, parent, &files)),
+            asset: st(&mix, "day_song")
+                .map(|p| resolve(p, mix_dir))
+                .transpose()?
+                .flatten(),
             placeholder: st(&mix, "day_song").is_none(),
             ..Cue::default()
         });
@@ -441,7 +628,9 @@ fn import_legacy(root: &Path, parent: &Path) -> Result<Project, Value> {
                     })
                     .and_then(|m| st(m, "clip"))
             })
-            .and_then(|p| resolve_asset(p, &root, parent, &files));
+            .map(|p| resolve(p, mix_dir))
+            .transpose()?
+            .flatten();
         let excerpt = asset
             .as_ref()
             .and_then(|p| crate::probe::duration_ms(&parent.join(p)).ok())
@@ -469,7 +658,10 @@ fn import_legacy(root: &Path, parent: &Path) -> Result<Project, Value> {
                 kind: CueKind::MusicBed,
                 start: at_time(start, song_end, song.is_some()),
                 duration_ms: end - start,
-                asset: st(m, "file").and_then(|p| resolve_asset(p, &root, parent, &files)),
+                asset: st(m, "file")
+                    .map(|p| resolve(p, mix_dir))
+                    .transpose()?
+                    .flatten(),
                 ..Cue::default()
             });
         }
@@ -480,7 +672,10 @@ fn import_legacy(root: &Path, parent: &Path) -> Result<Project, Value> {
                 continue;
             }
             let start = required_seconds(m, "time")?;
-            let asset = st(m, "clip").and_then(|p| resolve_asset(p, &root, parent, &files));
+            let asset = st(m, "clip")
+                .map(|p| resolve(p, mix_dir))
+                .transpose()?
+                .flatten();
             let duration_ms = if let Some(value) = m.get("end") {
                 let end = seconds(value)?;
                 end.checked_sub(start)
@@ -527,15 +722,15 @@ fn import_legacy(root: &Path, parent: &Path) -> Result<Project, Value> {
             }
         }
     }
-    let subtitle_files: Vec<_> = files
+    let subtitle_files: Vec<_> = paths
         .iter()
         .filter(|p| {
-            p.extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case("srt"))
+            (tree_root.is_some() || p.parent() == Some(scene_dir))
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("srt"))
         })
         .collect();
-    let scene_dir = scene_file.parent().unwrap_or(&root);
     let canonical = scene_dir
         .file_name()
         .map(|name| scene_dir.join(name).with_extension("srt"));
@@ -561,6 +756,11 @@ fn import_legacy(root: &Path, parent: &Path) -> Result<Project, Value> {
                 None
             }
         });
+    let subtitle_override = options
+        .srt
+        .map(|path| explicit_source(&path, false))
+        .transpose()?;
+    let subtitle = subtitle_override.as_ref().or(subtitle);
     if subtitle.is_none() && !subtitle_files.is_empty() {
         return Err(err(
             "import_file_ambiguous",
@@ -568,6 +768,7 @@ fn import_legacy(root: &Path, parent: &Path) -> Result<Project, Value> {
         ));
     }
     if let Some(subtitle) = subtitle {
+        check_input(subtitle, false)?;
         let text = fs::read_to_string(subtitle).map_err(|e| err("import_read_failed", e))?;
         for (i, block) in text.replace("\r\n", "\n").split("\n\n").enumerate() {
             let mut lines = block.lines();
@@ -637,23 +838,28 @@ fn import_legacy(root: &Path, parent: &Path) -> Result<Project, Value> {
         for (i, scene) in scenes.iter().enumerate() {
             let at = st(scene, "at")
                 .ok_or_else(|| err("import_invalid_scene", "Scene requires an anchor."))?;
-            let image = st(scene, "image").and_then(|s| {
-                let relative = scene_file
-                    .parent()
-                    .unwrap_or(&root)
-                    .join("images")
-                    .strip_prefix(&root)
+            let image = if let Some(s) = st(scene, "image") {
+                let base = tree_root.as_deref().unwrap_or(scene_dir);
+                let relative = scene_dir
+                    .strip_prefix(base)
                     .ok()
-                    .map(|base| base.join(s));
-                relative
+                    .map(|path| path.join("images").join(s.replace('\\', "/")));
+                let nearby = relative
                     .as_deref()
-                    .and_then(|path| safe_relative_file(&root, path))
-                    .map(|path| relative_path(&path, parent))
-                    .or_else(|| resolve_asset(s, &root, parent, &files))
-            });
+                    .map(|path| safe_relative_file(base, path))
+                    .transpose()?
+                    .flatten();
+                if let Some(path) = nearby {
+                    Some(relative_path(&path, parent))
+                } else {
+                    resolve(s, scene_dir)?
+                }
+            } else {
+                None
+            };
             project.scenes.push(Scene {
                 id: format!("legacy.scene.{i:03}"),
-                at: SceneAnchor::Shorthand(at.into()),
+                at: legacy_scene_anchor(at, starts, song)?,
                 image,
                 characters: st(scene, "note")
                     .map(|note| {
@@ -673,12 +879,13 @@ fn import_legacy(root: &Path, parent: &Path) -> Result<Project, Value> {
             });
         }
     }
-    let source_briefs: Vec<_> = files
+    let source_briefs: Vec<_> = paths
         .iter()
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("bildauftrag.md"))
+            (tree_root.is_some() || p.parent() == Some(scene_dir))
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("bildauftrag.md"))
         })
         .collect();
     let nearby_briefs: Vec<_> = source_briefs
@@ -706,6 +913,7 @@ fn import_legacy(root: &Path, parent: &Path) -> Result<Project, Value> {
         }
     };
     if let Some(path) = source_brief {
+        check_input(path, false)?;
         let source = fs::read_to_string(path).map_err(|e| err("import_read_failed", e))?;
         let lower = source.to_lowercase();
         let has_secret = lower.contains("-----begin private key-----")
@@ -860,8 +1068,67 @@ fn parse_script(source: &str, id: &str) -> Result<Project, Value> {
     }
     Ok(project)
 }
+// Read explicit editorial hints as hints, not as proof of the correct speaker.
+fn brief_role_notes(project: &Project) -> Vec<(String, String)> {
+    let Some(brief) = project
+        .metadata
+        .as_ref()
+        .and_then(|m| m.image_brief_markdown.as_deref())
+    else {
+        return Vec::new();
+    };
+    let mut notes = Vec::new();
+    for line in brief.lines() {
+        let lower = line.to_lowercase();
+        if !lower.contains("zugeordnet")
+            || !(lower.contains("falsch") || lower.contains("vermutlich"))
+        {
+            continue;
+        }
+        // The labels and digits are ASCII. Scan the original line rather than using
+        // offsets into the lowercased string, which can differ for Unicode text.
+        for (start, _) in line.match_indices(['Z', 'z']) {
+            let tail = &line[start..];
+            let Some(label) = tail.get(..5) else { continue };
+            if !label.eq_ignore_ascii_case("zeile") {
+                continue;
+            }
+            if start > 0
+                && line[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+            {
+                continue;
+            }
+            let mut rest = &tail[5..];
+            if rest.starts_with('n') || rest.starts_with('N') {
+                rest = &rest[1..];
+            }
+            if rest.chars().next().is_some_and(char::is_alphabetic) {
+                continue;
+            }
+            for token in rest
+                .trim_start_matches(|c: char| c == ':' || c.is_whitespace())
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+            {
+                if token.eq_ignore_ascii_case("und") {
+                    continue;
+                }
+                if !token.bytes().all(|c| c.is_ascii_digit()) {
+                    break;
+                }
+                notes.push((token.to_string(), line.trim().to_string()));
+            }
+        }
+    }
+    notes
+}
+
 fn role_findings(project: &Project) -> Value {
     let cast: HashSet<_> = project.cast.keys().map(|s| s.to_lowercase()).collect();
+    let brief_notes = brief_role_notes(project);
     let mut findings = Vec::new();
     let mut previous = None::<&str>;
     let mut direction = None::<&str>;
@@ -880,6 +1147,17 @@ fn role_findings(project: &Project) -> Value {
                 .iter()
                 .any(|e| e.line_id == id && e.code.as_deref().is_none_or(|c| c == code))
         };
+        if !allowed("role_note_in_brief") {
+            for (note_id, note) in &brief_notes {
+                let number = id.strip_prefix("line:").unwrap_or(id);
+                if number == note_id
+                    || (number.bytes().all(|b| b.is_ascii_digit())
+                        && number.trim_start_matches('0') == note_id.trim_start_matches('0'))
+                {
+                    findings.push(json!({"id":id,"code":"role_note_in_brief","speaker":speaker,"source":"metadata.image_brief_markdown","note":note}));
+                }
+            }
+        }
         let parts: Vec<_> = speaker
             .split(" und ")
             .map(|s| s.trim().to_lowercase())
@@ -921,22 +1199,53 @@ pub fn run(args: &[String]) -> Result<Value, Value> {
             &load_project(Path::new(&args[2])).map_err(|e| json!(e))?,
         ));
     }
-    if args.len() < 2 || !matches!(args[0].as_str(), "import-skript" | "import-legacy") {
+    let legacy = args
+        .first()
+        .is_some_and(|command| command == "import-legacy");
+    if args.len() < 2 || !(legacy || args[0] == "import-skript") {
         return Err(err(
             "usage",
-            "Usage: import-skript <file> | import-legacy <root> [--output <project.yaml>] [--apply] | check roles <project>.",
+            "Usage: import-skript <file> | import-legacy <root> | import-legacy --manifest <file> --mix-meta <file> --scenes <file> [--srt <file>] [--assets-root <directory>] [--episode-id <id>]. Import options: --output <project.yaml> and --dry-run or --apply.",
         ));
     }
-    let input = Path::new(&args[1]);
+    let input = args.get(1).filter(|s| !s.starts_with("--")).map(Path::new);
+    let mut options = LegacyOptions::default();
     let mut target = None::<PathBuf>;
     let mut apply = false;
     let mut dry = false;
-    let mut i = 2;
+    let mut i = if input.is_some() { 2 } else { 1 };
     while i < args.len() {
+        let value = args.get(i + 1).filter(|v| !v.starts_with("--"));
         match args[i].as_str() {
-            "--output" if i + 1 < args.len() && target.is_none() => {
-                target = Some(args[i + 1].clone().into());
-                i += 2
+            "--output" | "--manifest" | "--mix-meta" | "--scenes" | "--srt" | "--assets-root" => {
+                let option = match args[i].as_str() {
+                    "--output" => &mut target,
+                    "--manifest" if legacy && input.is_none() => &mut options.manifest,
+                    "--mix-meta" if legacy && input.is_none() => &mut options.mix_meta,
+                    "--scenes" if legacy && input.is_none() => &mut options.scenes,
+                    "--srt" if legacy && input.is_none() => &mut options.srt,
+                    "--assets-root" if legacy && input.is_none() => &mut options.assets_root,
+                    _ => {
+                        return Err(err(
+                            "usage",
+                            "Explicit source options cannot be combined with a positional input.",
+                        ));
+                    }
+                };
+                let value = value
+                    .filter(|_| option.is_none())
+                    .ok_or_else(|| err("usage", "Missing or repeated import path option."))?;
+                *option = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--episode-id" if legacy && options.episode_id.is_none() => {
+                options.episode_id = Some(
+                    value
+                        .filter(|id| !id.trim().is_empty() && !id.contains(['/', '\\', ':', '\0']))
+                        .ok_or_else(|| err("usage", "--episode-id requires a nonempty name without path separators or drive prefixes."))?
+                        .clone(),
+                );
+                i += 2;
             }
             "--apply" if !apply => {
                 apply = true;
@@ -952,12 +1261,25 @@ pub fn run(args: &[String]) -> Result<Value, Value> {
     if apply && dry {
         return Err(err("usage", "--apply and --dry-run cannot be combined."));
     }
-    let target = target.unwrap_or_else(|| {
-        if args[0] == "import-legacy" {
-            input.join("episode.yaml")
-        } else {
-            input.with_extension("episode.yaml")
-        }
+    if input.is_none()
+        && (!legacy
+            || options.manifest.is_none()
+            || options.mix_meta.is_none()
+            || options.scenes.is_none())
+    {
+        return Err(err(
+            "usage",
+            "Provide a positional input or all three of --manifest, --mix-meta and --scenes for import-legacy.",
+        ));
+    }
+    let target = target.unwrap_or_else(|| match input {
+        Some(root) if legacy => root.join("episode.yaml"),
+        Some(script) => script.with_extension("episode.yaml"),
+        None => options
+            .scenes
+            .as_ref()
+            .expect("explicit scenes argument")
+            .with_file_name("episode.yaml"),
     });
     let parent = fs::canonicalize(
         target
@@ -966,9 +1288,10 @@ pub fn run(args: &[String]) -> Result<Value, Value> {
             .unwrap_or(Path::new(".")),
     )
     .map_err(|e| err("import_output_invalid", e))?;
-    let project = if args[0] == "import-legacy" {
-        import_legacy(input, &parent)?
+    let project = if legacy {
+        import_legacy(input, options, &parent)?
     } else {
+        let input = input.expect("script argument");
         let source = fs::read_to_string(input).map_err(|e| err("import_read_failed", e))?;
         parse_script(&source, &episode_id(input))?
     };
@@ -1006,17 +1329,24 @@ mod path_tests {
         let temporary = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temporary.path()).unwrap();
         assert_eq!(
-            resolve_asset("Cargo.toml", &root, &root, &[]).as_deref(),
+            resolve_asset("Cargo.toml", &[&root], &root, &[])
+                .unwrap()
+                .as_deref(),
             Some("Cargo.toml")
         );
-        assert_eq!(resolve_asset("../Cargo.toml", &root, &root, &[]), None);
         assert_eq!(
-            resolve_asset(r"\\server\share\sound.wav", &root, &root, &[]),
+            resolve_asset("../Cargo.toml", &[&root], &root, &[]).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_asset(r"\\server\share\sound.wav", &[&root], &root, &[]).unwrap(),
             None
         );
         fs::write(root.join("Cargo.toml"), b"inside").unwrap();
         assert_eq!(
-            resolve_asset("Cargo.toml", &root, &root, &[]).as_deref(),
+            resolve_asset("Cargo.toml", &[&root], &root, &[])
+                .unwrap()
+                .as_deref(),
             Some("Cargo.toml")
         );
     }

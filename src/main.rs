@@ -1,5 +1,6 @@
 use std::{
     env,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -31,22 +32,28 @@ fn main() -> ExitCode {
     if args.len() == 1 && args[0] == "mcp" {
         return match mcp::serve() {
             Ok(()) => ExitCode::SUCCESS,
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
             Err(_) => ExitCode::from(1),
         };
     }
-    match run_args(&args) {
-        Ok(result) => {
-            println!("{result}");
-            ExitCode::SUCCESS
-        }
+    let (result, code) = match run_args(&args) {
+        Ok(result) => (result, ExitCode::SUCCESS),
         Err(error) => {
             let exit = match error.get("code").and_then(Value::as_str) {
                 Some("credits_exhausted" | "tts_auth_failed") => 3,
                 _ => 1,
             };
-            println!("{}", json!({ "ok": false, "error": error }));
-            ExitCode::from(exit)
+            (
+                json!({ "ok": false, "error": error }).to_string(),
+                ExitCode::from(exit),
+            )
         }
+    };
+    let mut stdout = io::stdout().lock();
+    match writeln!(stdout, "{result}").and_then(|_| stdout.flush()) {
+        Ok(()) => code,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(_) => ExitCode::from(1),
     }
 }
 

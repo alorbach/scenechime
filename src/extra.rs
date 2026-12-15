@@ -47,7 +47,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("reuse", "reuse find|apply <project> [options]"),
     (
         "import-legacy",
-        "import-legacy <directory> [--output <project>] [--dry-run | --apply]",
+        "import-legacy <directory> | import-legacy --manifest <file> --mix-meta <file> --scenes <file> [--srt <file>] [--assets-root <directory>]; both accept [--episode-id <id>] [--output <project>] [--dry-run | --apply]",
     ),
     (
         "import-skript",

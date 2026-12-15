@@ -1,5 +1,9 @@
 # Quality checks and word times
 
+Transcript objects accept an exact cue ID or line ID. A bare numeric key is also accepted for `line:` IDs, with the exact ID taking priority. Number words and numeric forms such as `viermal` and `4-mal` are normalized for comparison. Whitespace-only word splits retain the raw word difference without a warning. A non-Latin transcript against a Latin script produces `non_latin_transcript`, in addition to any text mismatch. The hiss heuristic is skipped for clips shorter than 1.5 seconds, and duration and level outliers are informational. Local Whisper receives cast names as a vocabulary hint, never the scripted dialogue.
+
+For `--model`, speech with similarity below 0.9 or a non-Latin artifact is retried once with 0.5 seconds of silence at each end and no voice activity filter. The result is a second opinion and cannot silently replace the first transcript. An explicitly supplied `--second-transcripts` entry takes precedence. Offline transcript input does not run a model or automatic retry.
+
 Use an existing transcript to run QA offline, or install Python and faster-whisper in the same environment that launches SceneChime. For model inference, pass the path to a local CTranslate2 model directory containing `model.bin`, `config.json` and `tokenizer.json`. A converted large-v2 model works with this interface. The subprocess runs offline, uses German for recognition, and leaves the provider diagnostics off stdout. CPU with int8 is the default. Use `--device cuda` for a compatible CUDA installation.
 
 ```sh

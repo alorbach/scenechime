@@ -56,6 +56,7 @@ fn fixture(dir: &Path) {
 fn mix(dir: &Path, flags: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_scenechime"))
         .current_dir(dir)
+        .env("SCENECHIME_LOCK_DIR", dir.join("render-locks"))
         .args(["mix", "show.json"])
         .args(flags)
         .output()
@@ -112,8 +113,14 @@ fn master_keeps_song_and_omits_only_bed_in_second_variant() {
     assert_eq!(result["duration_ms"], 2300);
     for variant in report["variants"].as_array().unwrap() {
         assert!(variant["duration_ms"].as_u64().unwrap().abs_diff(2300) <= 10);
-        assert!(variant["lufs"].is_number());
-        assert!(variant["true_peak_dbtp"].is_number());
+        assert!(
+            variant["loudness_delta_lu"].as_f64().unwrap().abs() <= 0.15,
+            "{variant}"
+        );
+        assert!(
+            variant["true_peak_dbtp"].as_f64().unwrap() <= -1.5,
+            "{variant}"
+        );
     }
     let old_report = fs::read(&report_path).unwrap();
     let old_mix = fs::read(&no_music).unwrap();
@@ -127,4 +134,33 @@ fn master_keeps_song_and_omits_only_bed_in_second_variant() {
             .iter()
             .all(|item| item["changed"] == false)
     );
+}
+
+#[test]
+#[ignore = "requires FFmpeg with libmp3lame"]
+fn master_preserves_headroom_for_hot_pcm() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path());
+    let path = dir.path().join("show.json");
+    let mut project: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let cues = project["cues"].as_array_mut().unwrap();
+    cues[1]["gain_db"] = json!(18.0);
+    cues[2]["gain_db"] = json!(18.0);
+    fs::write(path, serde_json::to_vec(&project).unwrap()).unwrap();
+
+    let result = mix(dir.path(), &["--variant", "ohne-musik"]);
+    let variant = &result["variants"][0];
+    assert!(
+        variant["premix_gain_db"].as_f64().unwrap() < -1.0,
+        "{variant}"
+    );
+    assert!(
+        variant["loudness_delta_lu"].as_f64().unwrap().abs() <= 0.15,
+        "{variant}"
+    );
+    assert!(
+        variant["true_peak_dbtp"].as_f64().unwrap() <= -1.5,
+        "{variant}"
+    );
+    assert!(variant["duration_ms"].as_u64().unwrap().abs_diff(2300) <= 10);
 }

@@ -20,6 +20,8 @@ const FRAMES_PER_MS: u64 = SAMPLE_RATE / 1000;
 const FRAME_BYTES: u64 = 8; // two little-endian f32 channels
 const BLOCK: usize = 480; // 10 ms
 const MEDIA_FORMATS: &str = "wav,mp3,flac,ogg,aac,mov,matroska,webm,aiff,caf,w64,ac3,ape,wv,opus";
+const LOUDNESS_TOLERANCE_LU: f64 = 0.1;
+const MAX_ENCODE_ATTEMPTS: usize = 4;
 
 #[derive(Clone, Copy)]
 enum Variant {
@@ -518,11 +520,23 @@ fn input_command(path: &Path, raw: bool) -> Command {
     command
 }
 
-fn measure(path: &Path, raw: bool, target: Target) -> Result<Measurement, Value> {
+fn with_gain(filter: &str, gain_db: f64) -> String {
+    if gain_db == 0.0 {
+        return filter.to_owned();
+    }
+    let gain = format!("volume={gain_db:.6}dB");
+    if filter.is_empty() {
+        gain
+    } else {
+        format!("{gain},{filter}")
+    }
+}
+
+fn measure(path: &Path, raw: bool, target: Target, gain_db: f64) -> Result<Measurement, Value> {
     let mut command = input_command(path, raw);
     command.args([
         "-af",
-        &format!("{}:print_format=json", target.filter()),
+        &with_gain(&format!("{}:print_format=json", target.filter()), gain_db),
         "-f",
         "null",
         "-",
@@ -598,21 +612,8 @@ fn decoded_frames(path: &Path) -> Result<u64, Value> {
     Ok(bytes / STEREO_S16_FRAME_BYTES)
 }
 
-fn master(
-    pcm: &Path,
-    mp3: &Path,
-    timeline_ms: u64,
-    target: Target,
-    premix_peak: f32,
-) -> Result<Value, Value> {
-    // Leave room for small true-peak changes from MP3 encoding.
-    let encoder_target = Target {
-        true_peak: (target.true_peak - 0.2).max(-9.0),
-        ..target
-    };
-    let measured = measure(pcm, true, encoder_target)?;
-    let mut command = input_command(pcm, true);
-    let statistics = match (
+fn normalization_filter(measured: &Measurement, encoder_target: Target) -> Option<String> {
+    match (
         measured.integrated,
         measured.range,
         measured.true_peak,
@@ -624,9 +625,13 @@ fn master(
             encoder_target.filter()
         )),
         _ => None,
-    };
-    if let Some(filter) = &statistics {
-        command.args(["-af", filter]);
+    }
+}
+
+fn encode_mp3(pcm: &Path, mp3: &Path, gain_db: f64) -> Result<(), Value> {
+    let mut command = input_command(pcm, true);
+    if gain_db != 0.0 {
+        command.args(["-af", &with_gain("", gain_db)]);
     }
     command
         .args([
@@ -645,7 +650,124 @@ fn master(
         ])
         .arg(mp3);
     execute(command, "encode")?;
-    let mastered = measure(mp3, false, target)?;
+    Ok(())
+}
+
+fn loudness_needs_correction(delta: f64) -> bool {
+    // FFmpeg reports measurements to a hundredth of a decibel. Keep the
+    // closed tolerance interval despite rounding in binary floating point.
+    delta.abs() > LOUDNESS_TOLERANCE_LU + 1e-9
+}
+
+fn correction_gain(measured: &Measurement, target: Target) -> Option<f64> {
+    let margin = target.true_peak - measured.true_peak?;
+    let delta = measured.integrated.map(|i| target.lufs - i);
+    if margin < 0.0 {
+        // MP3 coefficients can change slightly on the next encode. Add
+        // some reserve when a candidate already exceeds the ceiling.
+        return Some(delta.unwrap_or(0.0).min(margin - 0.05));
+    }
+    let delta = delta.filter(|d| loudness_needs_correction(*d))?;
+    let correction = delta.min(margin - 0.02);
+    // When the available headroom is exhausted, a gain increase would
+    // require additional limiting. Keep the peak-compliant result.
+    (correction.signum() == delta.signum() && correction.abs() >= 0.02).then_some(correction)
+}
+
+fn delivered_loudness_error(measured: &Measurement, target: Target) -> f64 {
+    if measured
+        .true_peak
+        .is_some_and(|peak| peak <= target.true_peak)
+    {
+        measured
+            .integrated
+            .map_or(f64::INFINITY, |lufs| (lufs - target.lufs).abs())
+    } else {
+        f64::INFINITY
+    }
+}
+
+fn master(
+    pcm: &Path,
+    mp3: &Path,
+    timeline_ms: u64,
+    target: Target,
+    premix_peak: f32,
+) -> Result<Value, Value> {
+    // The raw float sum preserves samples above full scale. Bring the
+    // whole mix below full scale before both normalization passes.
+    let premix_gain_db = (-1.0 - 20.0 * f64::from(premix_peak).log10()).min(0.0);
+    let encoder_target = Target {
+        true_peak: (target.true_peak - 0.2).max(-9.0),
+        ..target
+    };
+    let measured = measure(pcm, true, encoder_target, premix_gain_db)?;
+    let statistics = normalization_filter(&measured, encoder_target);
+    let filter = with_gain(statistics.as_deref().unwrap_or_default(), premix_gain_db);
+    let normalized = mp3.with_extension("f32le");
+    let mut command = input_command(pcm, true);
+    if !filter.is_empty() {
+        command.args(["-af", &filter]);
+    }
+    command
+        .args([
+            "-c:a",
+            "pcm_f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-f",
+            "f32le",
+        ])
+        .arg(&normalized);
+    execute(command, "normalize")?;
+
+    // Measure the delivered format, including changes introduced by the
+    // encoder. Every attempt starts from the same uncompressed master.
+    let best_mp3 = mp3.with_extension("candidate.mp3");
+    let mut best = None::<(Measurement, f64)>;
+    let mut gain_db = 0.0;
+    let mut attempt = 1;
+    let mastered = loop {
+        encode_mp3(&normalized, mp3, gain_db)?;
+        let candidate = measure(mp3, false, target, 0.0)?;
+        let error = delivered_loudness_error(&candidate, target);
+        if let Some(adjustment) =
+            correction_gain(&candidate, target).filter(|_| attempt < MAX_ENCODE_ATTEMPTS)
+        {
+            let best_error = best.as_ref().map_or(f64::INFINITY, |(previous, _)| {
+                delivered_loudness_error(previous, target)
+            });
+            if error < best_error {
+                fs::rename(mp3, &best_mp3).map_err(io_failure)?;
+                best = Some((candidate, gain_db));
+            } else {
+                fs::remove_file(mp3).map_err(io_failure)?;
+            }
+            gain_db += adjustment;
+            attempt += 1;
+            continue;
+        }
+        if let Some((previous, previous_gain)) = best {
+            if delivered_loudness_error(&previous, target) < error {
+                fs::rename(best_mp3, mp3).map_err(io_failure)?;
+                gain_db = previous_gain;
+                break previous;
+            }
+            fs::remove_file(best_mp3).map_err(io_failure)?;
+        }
+        break candidate;
+    };
+    fs::remove_file(normalized).map_err(io_failure)?;
+    if mastered.true_peak.is_some_and(|tp| tp > target.true_peak) {
+        return Err(json!({
+            "code":"mix_true_peak_above_target",
+            "true_peak_dbtp":mastered.true_peak,
+            "target_true_peak_dbtp":target.true_peak,
+            "encode_attempts":attempt,
+        }));
+    }
     let frames = decoded_frames(mp3)?;
     let decoded_ms = (frames + FRAMES_PER_MS / 2) / FRAMES_PER_MS;
     if frames.abs_diff(timeline_ms * FRAMES_PER_MS) > 10 * FRAMES_PER_MS {
@@ -654,18 +776,12 @@ fn master(
         );
     }
     let mut warnings = Vec::new();
-    if statistics.is_none() {
+    if statistics.is_none() || mastered.integrated.is_none() || mastered.true_peak.is_none() {
         warnings.push("loudness_measurement_unavailable");
-    }
-    if premix_peak > 1.0 {
-        warnings.push("premix_peak_above_full_scale");
-    }
-    if mastered.true_peak.is_some_and(|tp| tp > target.true_peak) {
-        warnings.push("true_peak_above_target");
     }
     if mastered
         .integrated
-        .is_some_and(|i| (i - target.lufs).abs() > 0.3)
+        .is_some_and(|i| loudness_needs_correction(i - target.lufs))
     {
         warnings.push("loudness_outside_tolerance");
     }
@@ -675,6 +791,9 @@ fn master(
         "lra":mastered.range,
         "true_peak_dbtp":mastered.true_peak,
         "loudness_delta_lu":mastered.integrated.map(|i| i-target.lufs),
+        "premix_gain_db":premix_gain_db,
+        "encoder_gain_db":gain_db,
+        "encode_attempts":attempt,
         "warnings":warnings,
     }))
 }
@@ -918,13 +1037,13 @@ pub fn run(args: &[String]) -> Result<Value, Value> {
             timeline
                 .audio_duration_ms
                 .saturating_mul(FRAMES_PER_MS * FRAME_BYTES)
-                .saturating_mul(options.variants.len() as u64),
+                .saturating_mul(options.variants.len() as u64 + 1),
         )
         .saturating_add(
             timeline
                 .audio_duration_ms
                 .saturating_mul(30)
-                .saturating_mul(options.variants.len() as u64),
+                .saturating_mul(options.variants.len() as u64 + 1),
         );
     if fs2::available_space(&temp_root).map_err(io_failure)? < needed {
         return Err(failure(

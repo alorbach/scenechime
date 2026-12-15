@@ -53,6 +53,62 @@ fn fixture() -> Value {
 
 #[test]
 #[ignore = "requires FFmpeg"]
+fn legacy_keys_numbers_and_non_latin_artifacts_are_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    wave(&root.join("take.wav"));
+    let mut project = fixture();
+    project["cues"][0]["id"] = json!("line:001");
+    project["cues"][0]["line_id"] = json!("line:001");
+    project["cues"][0]["text"] = json!("Viermal. Eins. Zwei.");
+    project["cues"][1]["id"] = json!("line:002");
+    project["cues"][1]["line_id"] = json!("line:002");
+    project["cues"][1]["start"]["cue"] = json!("line:001");
+    write_json(root, "episode.json", &project);
+    write_json(
+        root,
+        "heard.json",
+        &json!({"001":"4-mal, 1, 2", "002":"これは異なる"}),
+    );
+    let result = invoke(
+        root,
+        &[
+            "qa",
+            "episode.json",
+            "--transcripts",
+            "heard.json",
+            "--details",
+        ],
+    );
+    assert_eq!(result["lines"][0]["state"], "ok");
+    assert_eq!(result["lines"][1]["state"], "fail");
+    assert!(
+        result["lines"][1]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["code"] == "non_latin_transcript")
+    );
+    write_json(
+        root,
+        "heard.json",
+        &json!({"001":"wrong", "line:001":"4 mal, 1, 2", "002":"Geh jetzt heim"}),
+    );
+    let result = invoke(
+        root,
+        &[
+            "qa",
+            "episode.json",
+            "--transcripts",
+            "heard.json",
+            "--details",
+        ],
+    );
+    assert_eq!(result["lines"][0]["state"], "ok");
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
 fn incorrect_transcript_is_flagged_and_exception_suppresses_it() {
     assert!(
         Command::new("ffmpeg")
@@ -194,8 +250,7 @@ fn aliases_and_compounds_leave_raw_word_differences_visible() {
         compound["word_error_rate"].as_f64().unwrap()
             > compound["normalized_word_error_rate"].as_f64().unwrap()
     );
-    assert_eq!(compound["state"], "warn");
-    assert_eq!(compound["findings"][0]["code"], "transcript_variation");
+    assert_eq!(compound["state"], "ok");
     let missing = &result["lines"][1];
     assert_eq!(missing["state"], "warn");
     assert!(

@@ -23,7 +23,6 @@ const IMAGE_FORMATS: &str = "image2,png_pipe,jpeg_pipe,webp_pipe";
 const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
 const MAX_IMAGE_SIDE: u64 = 8192;
 const MAX_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
-const TRANSITION_SECONDS: f64 = 0.6;
 
 struct Options {
     source: PathBuf,
@@ -38,6 +37,9 @@ struct Still {
     path: PathBuf,
     duration_frames: u64,
     start_frame: u64,
+    anchor_frame: u64,
+    logical_duration_frames: u64,
+    transition_frames: u64,
 }
 
 struct Caption {
@@ -311,23 +313,45 @@ fn stills(
         // Extend the first image back to frame zero so there is no black gap.
         references[0].0 = 0;
     }
+    let mut starts = Vec::with_capacity(references.len());
+    let mut transitions = Vec::with_capacity(references.len());
+    for (index, &(anchor, id, _)) in references.iter().enumerate() {
+        let next = references.get(index + 1).map_or(frames, |item| item.0);
+        if anchor >= next || next > frames {
+            return Err(
+                json!({"code":"invalid_scene_timing","message":"Each picture needs at least one frame within the audio duration.","cue_id":id}),
+            );
+        }
+        let half = if index > 0 && id.starts_with("legacy.scene.") {
+            9.min((anchor - references[index - 1].0) / 2)
+                .min((next - anchor) / 2)
+        } else {
+            0
+        };
+        starts.push(anchor - half);
+        transitions.push(if index == 0 {
+            0
+        } else if id.starts_with("legacy.scene.") {
+            half * 2
+        } else {
+            18
+        });
+    }
     references
         .iter()
         .enumerate()
-        .map(|(index, &(start, id, asset))| {
-            let end = references.get(index + 1).map_or(frames, |next| next.0);
-            if start >= end || end > frames {
-                return Err(json!({
-                    "code":"invalid_scene_timing",
-                    "message":"Each picture needs at least one frame within the audio duration.",
-                    "cue_id":id,
-                }));
-            }
+        .map(|(index, &(anchor, id, asset))| {
+            let start = starts[index];
+            let end = starts.get(index + 1).copied().unwrap_or(frames);
+            let logical_end = references.get(index + 1).map_or(frames, |next| next.0);
             Ok(Still {
                 id: id.into(),
                 path: image(directory, asset, id)?,
                 duration_frames: end - start,
                 start_frame: start,
+                anchor_frame: anchor,
+                logical_duration_frames: logical_end - anchor,
+                transition_frames: transitions[index],
             })
         })
         .collect()
@@ -539,9 +563,9 @@ fn render(options: Options) -> Result<Value, Value> {
     let captions = captions(&project, &resolved, duration);
     let long_stills: Vec<_> = stills
         .iter()
-        .filter(|still| still.duration_frames > 30 * FPS)
+        .filter(|still| still.logical_duration_frames > 30 * FPS)
         .collect();
-    let warnings: Vec<_> = long_stills.iter().take(5).map(|still| json!({"code":"image_gap_over_30s","cue_id":still.id,"duration_ms":still.duration_frames.saturating_mul(1000)/FPS})).collect();
+    let warnings: Vec<_> = long_stills.iter().take(5).map(|still| json!({"code":"image_gap_over_30s","cue_id":still.id,"duration_ms":still.logical_duration_frames.saturating_mul(1000)/FPS})).collect();
     let mut plan = json!({
         "ok": true,
         "profile": "spotify",
@@ -582,7 +606,7 @@ fn render(options: Options) -> Result<Value, Value> {
     backup::write(&srt_path, srt.as_bytes(), false)?;
     backup::write(&ass_path, ass.as_bytes(), false)?;
     let scene_times: Vec<_> = stills.iter().map(|still| {
-        json!({"id":still.id,"start_frame":still.start_frame,"frames":still.duration_frames})
+        json!({"id":still.id,"start_frame":still.anchor_frame,"frames":still.logical_duration_frames,"transition_start_frame":still.start_frame,"transition_frames":still.transition_frames})
     }).collect();
     let report = json!({
         "profile":"spotify","scenes":scene_times,"cues":resolved.cues.len(),
@@ -681,14 +705,19 @@ fn render_segments(work: &Path, stills: &[Still]) -> Result<(), Value> {
         let name = format!("segment-{index:06}.mp4");
         let mut command = ffmpeg(Some(work));
         add_still(&mut command, &still.path);
-        let filter = if let Some(previous) = index.checked_sub(1).map(|i| &stills[i]) {
+        let filter = if let Some(previous) = index
+            .checked_sub(1)
+            .map(|i| &stills[i])
+            .filter(|_| still.transition_frames > 0)
+        {
             add_still(&mut command, &previous.path);
             let held = picture_filter(&format!(
                 "{:.6}",
                 1.0 + zoom_amount(previous.duration_frames)
             ));
+            let transition_seconds = still.transition_frames as f64 / FPS as f64;
             format!(
-                "[0:v]{zoom}[next];[1:v]{held}[prev];[next][prev]blend=all_expr='B*(1-min(T/{TRANSITION_SECONDS},1))+A*min(T/{TRANSITION_SECONDS},1)':enable='lt(t,{TRANSITION_SECONDS})'[v]"
+                "[0:v]{zoom}[next];[1:v]{held}[prev];[next][prev]blend=all_expr='B*(1-min(T/{transition_seconds},1))+A*min(T/{transition_seconds},1)':enable='lt(t,{transition_seconds})'[v]"
             )
         } else {
             format!("[0:v]{zoom}[v]")
