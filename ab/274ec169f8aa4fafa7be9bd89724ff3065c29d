@@ -1,0 +1,51 @@
+docs/import.md
+  s_08c3a4a5b483bf::t_c4d40c44bb08e0 22
+docs/qa.md
+  s_08c3a4a5b483bf::t_1f912e04552ba2 5-6,11-12,25-28
+docs/whisper.md
+  s_77e3f59e543ceb::t_8a31fad29e4b93 1-16
+schema/build_v2.py
+  s_77e3f59e543ceb::t_5eb7eadcdf9568 1-24
+schema/project.schema.json
+  s_08c3a4a5b483bf::t_736ad39ad58de5 281-287
+src/import.rs
+  s_08c3a4a5b483bf::t_5f635a5358ce4e 12,184-201,207,214,217,221,229,234,239,261,265-272,275-281,287,473-492,620,622,628,648,654-662,664-667,690-691,693,697,708-709,721,872,887,893,1007-1012,1357-1372,1378-1385,1391,1395,1399,1404
+src/model.rs
+  s_77e3f59e543ceb::t_5eb57edd1bd095 150-151
+src/qa.rs
+  s_08c3a4a5b483bf::t_26d86ab0c69928 239-325,343-345,357,359-371,378-380,382,384,464-480,895-896,915-916,1044-1045,1088,1091,1093-1139,1435-1441,1445-1450,1455,1638-1676
+src/status.rs
+  s_08c3a4a5b483bf::t_f6bbe51cfe194b 4,26,37,50-52,97,122-129,218,220,243
+tests/import_paths.rs
+  s_08c3a4a5b483bf::t_4d4e1cd0bf0b1a 200-305
+tests/qa.rs
+  s_08c3a4a5b483bf::t_b8d8b615ed996a 54-110,321-398
+tests/status.rs
+  s_08c3a4a5b483bf::t_261ae331159e81 45-88
+tests/whisper_diagnostics.rs
+  s_08c3a4a5b483bf::t_09abe16763fd88 1-88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ab274ec169f8aa4fafa7be9bd89724ff3065c29d",
+  "prompts": {},
+  "sessions": {
+    "s_08c3a4a5b483bf": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a275a6-1b0e-73a0-9e10-7b0794740ea3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    },
+    "s_77e3f59e543ceb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27642-ff41-7301-86b0-142fa3cdc474",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Andre Lorbach <alorbach@adiscon.com>"
+    }
+  }
+}
