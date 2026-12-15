@@ -208,32 +208,113 @@ fn transcripts(value: Value) -> Result<BTreeMap<String, Transcript>, Value> {
 }
 
 const WHISPER: &str = r#"
+import hashlib
 import json
+import platform
+import re
 import sys
 from pathlib import Path
+from importlib.metadata import PackageNotFoundError, version
 from faster_whisper import WhisperModel
 from faster_whisper.audio import decode_audio
 import numpy as np
 
+def package_version(name):
+    try:
+        value = version(name)
+    except PackageNotFoundError:
+        return None
+    return value if re.fullmatch(r"[0-9][A-Za-z0-9.+!_-]{0,63}", value) else None
+
+def cpu_flags():
+    if sys.platform != "linux":
+        return None
+    allowed = {
+        "sse4_1", "sse4_2", "avx", "avx2", "avx512f", "avx512_vnni",
+        "avx512_bf16", "avx_vnni", "f16c", "fma", "amx_int8",
+        "neon", "asimd", "asimddp", "dotprod", "sve", "sve2", "i8mm", "bf16",
+    }
+    common = None
+    try:
+        with open("/proc/cpuinfo", encoding="ascii", errors="ignore") as cpu:
+            for line in cpu:
+                field, _, values = line.partition(":")
+                if field.strip().lower() in {"flags", "features"}:
+                    flags = allowed.intersection(values.split())
+                    common = flags if common is None else common.intersection(flags)
+    except OSError:
+        return None
+    return sorted(common) if common is not None else None
+
+def stream_hash(stream):
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(block)
+    return digest.hexdigest()
+
+def file_hash(file):
+    try:
+        with file.open("rb") as stream:
+            return stream_hash(stream)
+    except OSError:
+        return None
+
 job = json.load(sys.stdin)
 path = Path(job["model"])
-assert path.is_dir() and all((path / x).is_file() for x in ("model.bin", "config.json", "tokenizer.json"))
-model = WhisperModel(str(path), device=job["device"], compute_type="int8" if job["device"] == "cpu" else "float16", cpu_threads=4, num_workers=1, local_files_only=True)
+model_files = ("model.bin", "config.json", "tokenizer.json")
+assert path.is_dir() and all((path / file).is_file() for file in model_files)
+settings = dict(device=job["device"], compute_type="int8" if job["device"] == "cpu" else "float16",
+                cpu_threads=4, num_workers=1, local_files_only=True)
+decoder = dict(language="de", beam_size=5, temperature=0.0, word_timestamps=True,
+               condition_on_previous_text=False, vad_filter=False)
+prompt = job.get("cast_prompt") or None
+retry = job.get("retry", False)
+pad_samples = 8000
+sample_rate = 16000
+padding = pad_samples / sample_rate
+model = WhisperModel(str(path), **settings)
+environment = None
+if job.get("include_environment", False):
+    platform_names = {"linux": "linux", "win32": "windows", "darwin": "macos"}
+    arch_names = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64",
+                  "aarch64": "aarch64", "i386": "x86", "i686": "x86", "x86": "x86"}
+    compute = getattr(getattr(model, "model", None), "compute_type", None)
+    known_compute = {"int8", "int8_float32", "int8_float16", "int8_bfloat16",
+                     "int16", "float32", "float16", "bfloat16"}
+    optional_files = ("preprocessor_config.json", "vocabulary.json", "vocabulary.txt")
+    environment = {
+        "python": platform.python_version(),
+        "packages": {name: package_version(name) for name in
+                     ("faster-whisper", "ctranslate2", "av", "numpy")},
+        "os": platform_names.get(sys.platform),
+        "arch": arch_names.get(platform.machine().lower()),
+        "cpu_flags": cpu_flags(),
+        "model_sha256": {file: file_hash(path / file) for file in
+                         model_files + optional_files if (path / file).is_file()},
+        "audio_sha256": {},
+        "cast_prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest() if prompt else None,
+        "settings": {**settings, **decoder,
+                     "compute_type_actual": compute if compute in known_compute else None,
+                     "retry_padding_ms_per_side": int(padding * 1000)},
+    }
 result = {}
 for key, audio in job["audio"].items():
     text = []
     words = []
     with open(audio, "rb") as media:
-        retry = job.get("retry", False)
-        samples = decode_audio(media, sampling_rate=16000) if retry else media
-        duration = len(samples) / 16000 if retry else 0
-        source = np.pad(samples, (8000, 8000)) if retry else samples
-        segments, _ = model.transcribe(source, language="de", beam_size=5, temperature=0.0, word_timestamps=True, condition_on_previous_text=False, initial_prompt=job.get("cast_prompt") or None, vad_filter=False)
+        if environment is not None and key != job.get("mix_input_key"):
+            environment["audio_sha256"][key] = stream_hash(media)
+            media.seek(0)
+        samples = decode_audio(media, sampling_rate=sample_rate) if retry else media
+        duration = len(samples) / sample_rate if retry else 0
+        source = np.pad(samples, (pad_samples, pad_samples)) if retry else samples
+        segments, _ = model.transcribe(source, **decoder, initial_prompt=prompt)
         for segment in segments:
             text.append(segment.text)
-            words.extend({"word": w.word, "start": max(0.0, min(duration, w.start - 0.5)) if retry else w.start, "end": max(0.0, min(duration, w.end - 0.5)) if retry else w.end} for w in segment.words or [] if not retry or (w.end > 0.5 and w.start < duration + 0.5))
+            words.extend({"word": w.word, "start": max(0.0, min(duration, w.start - padding)) if retry else w.start, "end": max(0.0, min(duration, w.end - padding)) if retry else w.end} for w in segment.words or [] if not retry or (w.end > padding and w.start < duration + padding))
     result[key] = {"text": " ".join(text).strip(), "words": words}
-json.dump(result, sys.stdout, ensure_ascii=True)
+output = {"lines": result, "whisper_environment": environment} if environment is not None else result
+json.dump(output, sys.stdout, ensure_ascii=True)
 "#;
 
 fn whisper_error(reason: &'static str, message: &'static str) -> Value {
@@ -330,14 +411,37 @@ fn whisper(
     cast_prompt: &str,
     retry: bool,
 ) -> Result<BTreeMap<String, Transcript>, Value> {
+    whisper_with_environment(model, device, audio, cast_prompt, retry, false, None)
+        .map(|result| result.lines)
+}
+
+#[derive(Default)]
+struct WhisperResult {
+    lines: BTreeMap<String, Transcript>,
+    environment: Option<Value>,
+}
+
+fn whisper_with_environment(
+    model: &str,
+    device: &str,
+    audio: &BTreeMap<String, PathBuf>,
+    cast_prompt: &str,
+    retry: bool,
+    include_environment: bool,
+    mix_input_key: Option<&str>,
+) -> Result<WhisperResult, Value> {
     if audio.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(WhisperResult::default());
     }
     let model = local(Path::new(model), false)?;
     for file in ["model.bin", "config.json", "tokenizer.json"] {
         local(&model.join(file), true)?;
     }
-    let request = json!({"model":model,"device":device,"audio":audio,"cast_prompt":cast_prompt,"retry":retry}).to_string();
+    let request = json!({
+        "model": model, "device": device, "audio": audio, "cast_prompt": cast_prompt,
+        "retry": retry, "include_environment": include_environment, "mix_input_key": mix_input_key,
+    })
+    .to_string();
     let python = if cfg!(windows) { "python" } else { "python3" };
     let failed = || {
         whisper_error(
@@ -392,7 +496,19 @@ fn whisper(
     if result.len() as u64 > MAX_TRANSCRIPT_BYTES {
         return Err(failed());
     }
-    transcripts(serde_json::from_slice(&result).map_err(|_| failed())?)
+    let value: Value = serde_json::from_slice(&result).map_err(|_| failed())?;
+    let environment = if include_environment {
+        value
+            .get("whisper_environment")
+            .filter(|item| item.is_object())
+            .cloned()
+    } else {
+        None
+    };
+    Ok(WhisperResult {
+        lines: transcripts(value)?,
+        environment,
+    })
 }
 
 fn number(n: u32) -> String {
@@ -510,6 +626,52 @@ fn subtitle_artifact(expected: &[String], heard: &[String]) -> bool {
     })
 }
 
+fn repeated_transcript(expected: &[String], heard: &[String]) -> bool {
+    const REPEATS: usize = 4;
+    for words in 1..=4 {
+        for repeated in heard.windows(words * REPEATS) {
+            let first = &repeated[..words];
+            if repeated
+                .chunks_exact(words)
+                .skip(1)
+                .all(|part| part == first)
+                && !expected
+                    .windows(repeated.len())
+                    .any(|script| script == repeated)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn transcript_artifacts(
+    script: &str,
+    text: &str,
+    expected: &[String],
+    heard: &[String],
+) -> Vec<&'static str> {
+    let mut artifacts = Vec::new();
+    if script
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .all(is_latin_letter)
+        && text
+            .chars()
+            .any(|c| c.is_alphabetic() && !is_latin_letter(c))
+    {
+        artifacts.push("non_latin_transcript");
+    }
+    if repeated_transcript(expected, heard) {
+        artifacts.push("transcript_repetition");
+    }
+    if subtitle_artifact(expected, heard) {
+        artifacts.push("transcription_artifact");
+    }
+    artifacts
+}
+
 fn reduced_speech_tag(verb: &str) -> Option<&'static str> {
     match verb {
         "sagte" => Some("sagt"),
@@ -535,6 +697,12 @@ fn speech_tag_variant(expected: &[String], heard: &[String], cast_subject: bool)
     let Some(reduced) = reduced_speech_tag(verb) else {
         return false;
     };
+    if cast_subject && rest.is_empty() {
+        if let [name] = subject {
+            return spoken.strip_prefix(reduced) == Some(name.as_str())
+                || spoken.strip_prefix(verb) == Some(name.as_str());
+        }
+    }
     if spoken != reduced && spoken != verb {
         return false;
     }
@@ -950,15 +1118,26 @@ fn known_exception(project: &Project, cue: &Cue, code: &str) -> bool {
 
 struct TranscriptEvidence {
     score: f64,
-    artifact: bool,
+    artifacts: Vec<&'static str>,
     matches: bool,
+    exact_match: bool,
+    exact_before_trailing_noise: bool,
     short_variant: bool,
     partial_tag: bool,
 }
 
 impl TranscriptEvidence {
+    fn is_artifact(&self) -> bool {
+        !self.artifacts.is_empty()
+    }
+
     fn plausible_with_artifact(&self) -> bool {
-        self.artifact || self.matches || self.short_variant || self.partial_tag
+        self.is_artifact() || self.supports_script()
+    }
+
+    fn supports_script(&self) -> bool {
+        self.exact_before_trailing_noise
+            || (!self.is_artifact() && (self.matches || self.short_variant || self.partial_tag))
     }
 }
 
@@ -1031,18 +1210,6 @@ impl<'a> Line<'a> {
             return Ok(());
         };
 
-        let script_is_latin = expected
-            .chars()
-            .filter(|c| c.is_alphabetic())
-            .all(is_latin_letter);
-        if script_is_latin
-            && found
-                .text
-                .chars()
-                .any(|c| c.is_alphabetic() && !is_latin_letter(c))
-        {
-            self.findings.insert("non_latin_transcript", "warn");
-        }
         let expected = tokens(expected);
         if expected.is_empty() {
             self.findings.insert("script_text_missing", "fail");
@@ -1101,7 +1268,8 @@ impl<'a> Line<'a> {
         minimum: f64,
         aliases: &Aliases,
     ) -> Result<(), Value> {
-        let expected = tokens(self.cue.text.as_deref().unwrap_or_default());
+        let script = self.cue.text.as_deref().unwrap_or_default();
+        let expected = tokens(script);
         if expected.is_empty() {
             return Ok(());
         }
@@ -1116,7 +1284,18 @@ impl<'a> Line<'a> {
             }));
         let assess = |transcript: &Transcript, known_score| {
             let raw = tokens(&transcript.text);
-            let artifact = subtitle_artifact(&expected, &raw);
+            let artifacts = transcript_artifacts(script, &transcript.text, &expected, &raw);
+            // Only strip a standalone non-Latin suffix. Removing words from
+            // inside a transcript could hide a missing or inserted word.
+            let exact_before_trailing_noise = artifacts.as_slice() == ["non_latin_transcript"]
+                && raw
+                    .iter()
+                    .rposition(|word| {
+                        !word
+                            .chars()
+                            .all(|c| c.is_alphabetic() && !is_latin_letter(c))
+                    })
+                    .is_some_and(|last_clean| raw[..=last_clean] == expected);
             let (heard, _) = aliases.apply(&raw);
             let score = if let Some(score) = known_score {
                 score
@@ -1126,8 +1305,10 @@ impl<'a> Line<'a> {
             };
             Ok::<_, Value>(TranscriptEvidence {
                 score,
-                artifact,
+                artifacts,
                 matches: !heard.is_empty() && score >= minimum,
+                exact_match: heard == expected,
+                exact_before_trailing_noise,
                 short_variant: short && speech_tag_variant(&expected, &heard, cast_subject),
                 partial_tag: cast_subject && partial_speech_tag(&expected, &heard),
             })
@@ -1139,31 +1320,58 @@ impl<'a> Line<'a> {
             .map(|text| assess(text, None))
             .transpose()?;
         self.second_similarity = second.as_ref().map(|evidence| evidence.score);
+        let second = second.as_ref();
         let Some(hypothesis) = &self.hypothesis else {
+            if let Some(alternate) = second {
+                self.findings
+                    .extend(alternate.artifacts.iter().map(|code| (*code, "warn")));
+                if alternate.exact_match && !alternate.is_artifact() {
+                    self.findings.remove("transcript_missing");
+                    self.findings.insert("transcription_disagreement", "warn");
+                }
+            }
             return Ok(());
         };
         let first = assess(hypothesis, self.similarity)?;
-        let second = second.as_ref();
-        if first.artifact || second.is_some_and(|evidence| evidence.artifact) {
-            self.findings.insert("transcription_artifact", "warn");
-            // Ignore the credit as evidence. Keep a mismatch if the usable
-            // transcript contains a substantive contradiction.
+        if first.is_artifact() || second.is_some_and(TranscriptEvidence::is_artifact) {
+            self.findings.extend(
+                std::iter::once(&first)
+                    .chain(second)
+                    .flat_map(|evidence| evidence.artifacts.iter().map(|code| (*code, "warn"))),
+            );
+            if first.is_artifact() {
+                self.findings.remove("transcript_variation");
+                self.findings.remove("child_pronunciation");
+            }
+            // Only a usable transcript can establish a text mismatch here.
             if first.plausible_with_artifact()
                 && second.is_none_or(TranscriptEvidence::plausible_with_artifact)
             {
                 self.findings.remove("transcript_mismatch");
-                if first.partial_tag || second.is_some_and(|evidence| evidence.partial_tag) {
+                if !first.supports_script()
+                    && !second.is_some_and(TranscriptEvidence::supports_script)
+                {
+                    self.findings.insert("transcription_unreliable", "fail");
+                }
+                if (!first.is_artifact() && first.partial_tag)
+                    || second
+                        .is_some_and(|evidence| !evidence.is_artifact() && evidence.partial_tag)
+                {
                     self.findings.insert("incomplete_speech_tag", "warn");
                 }
-                if (!first.matches && first.short_variant && !first.artifact)
+                if (!first.matches && first.short_variant && !first.is_artifact())
                     || second.is_some_and(|evidence| {
-                        !evidence.matches && evidence.short_variant && !evidence.artifact
+                        !evidence.matches && evidence.short_variant && !evidence.is_artifact()
                     })
                 {
                     self.findings.insert("short_line_variation", "warn");
                 }
             } else {
                 self.findings.insert("transcript_mismatch", "fail");
+            }
+        } else if first.matches {
+            if second.is_some_and(|evidence| !evidence.matches) {
+                self.findings.insert("transcription_disagreement", "warn");
             }
         } else if self.findings.contains_key("transcript_mismatch") {
             if second.is_some_and(|evidence| evidence.matches) {
@@ -1195,6 +1403,9 @@ impl<'a> Line<'a> {
         } else {
             "warn"
         };
+        let retake_suggested = active
+            .iter()
+            .any(|(code, severity)| **severity == "fail" && **code != "transcription_unreliable");
         json!({
             "cue_id":self.cue.id, "line_id":line_id(self.cue), "state":state,
             "speaker":self.cue.speaker, "hypothesis":self.hypothesis.map(|h|h.text),
@@ -1206,7 +1417,7 @@ impl<'a> Line<'a> {
             "missing_words":self.missing, "additional_words":self.added,
             "audio":self.signal.map(|signal| signal.values()),
             "findings":findings(&active), "accepted_exceptions":findings(&accepted),
-            "retake_suggested":state=="fail",
+            "retake_suggested":retake_suggested,
         })
     }
 }
@@ -1407,7 +1618,7 @@ fn qa(args: &[String]) -> Result<Value, Value> {
             "--second-transcripts",
             "--aliases",
         ],
-        &["--details", "--apply", "--dry-run"],
+        &["--details", "--apply", "--dry-run", "--verify-all"],
     )?;
     let minimum = options
         .get("--min-similarity")
@@ -1422,6 +1633,13 @@ fn qa(args: &[String]) -> Result<Value, Value> {
     let model = options.get("--model");
     if fixture.is_some() && model.is_some() {
         return Err(usage());
+    }
+    let verify_all = options.has("--verify-all");
+    if verify_all && model.is_none() {
+        return Err(error(
+            "qa_verify_all_requires_model",
+            "Supply --model with --verify-all. For offline QA, use --second-transcripts.",
+        ));
     }
     if options.get("--mix-words").is_some() && options.get("--mix").is_none() {
         return Err(usage());
@@ -1449,7 +1667,8 @@ fn qa(args: &[String]) -> Result<Value, Value> {
         return Ok(
             json!({"ok":true,"dry_run":true,"episode_id":project.episode_id,
             "speech_cues":requested.len(),"would_check_mix":options.get("--mix").is_some(),
-            "would_write":target,"transcription":if model.is_some(){"faster-whisper"}else{"offline_json"}}),
+            "would_write":target,"verify_all":verify_all,
+            "transcription":if model.is_some(){"faster-whisper"}else{"offline_json"}}),
         );
     }
     if fixture.is_none() && model.is_none() {
@@ -1499,16 +1718,19 @@ fn qa(args: &[String]) -> Result<Value, Value> {
         }
         audio.insert(mix_key.clone(), path.clone());
     }
-    let mut primary = if let Some(path) = fixture {
-        transcripts(read_data(Path::new(path))?)?
+    let (mut primary, whisper_environment) = if let Some(path) = fixture {
+        (transcripts(read_data(Path::new(path))?)?, None)
     } else {
-        whisper(
+        let result = whisper_with_environment(
             model.unwrap(),
             options.get("--device").unwrap_or("cpu"),
             &audio,
             &project.cast.keys().cloned().collect::<Vec<_>>().join(", "),
             false,
-        )?
+            options.has("--details") || target.is_some(),
+            Some(&mix_key),
+        )?;
+        (result.lines, result.environment)
     };
     let mixed = if mix_audio.is_some() {
         let text = if let Some(words) = options.get("--mix-words") {
@@ -1545,24 +1767,21 @@ fn qa(args: &[String]) -> Result<Value, Value> {
             if find(&second).is_some() {
                 continue;
             }
-            if let (Some(first), Some(script), Some(path)) = (
-                find(&primary),
-                line.cue.text.as_deref(),
-                line.audio.as_ref(),
-            ) {
+            let first = find(&primary);
+            if verify_all || first.is_none() {
+                if let Some(path) = &line.audio {
+                    retry_audio.insert(line.cue.id.clone(), path.clone());
+                }
+                continue;
+            }
+            if let (Some(first), Some(script), Some(path)) =
+                (first, line.cue.text.as_deref(), line.audio.as_ref())
+            {
                 let expected = tokens(script);
-                let (heard, _) = aliases.apply(&tokens(&first.text));
+                let raw = tokens(&first.text);
+                let (heard, _) = aliases.apply(&raw);
                 let cmp = compare(&expected, &heard)?;
-                let artifact = script
-                    .chars()
-                    .filter(|c| c.is_alphabetic())
-                    .all(is_latin_letter)
-                    && first
-                        .text
-                        .chars()
-                        .any(|c| c.is_alphabetic() && !is_latin_letter(c));
-                if artifact
-                    || subtitle_artifact(&expected, &tokens(&first.text))
+                if !transcript_artifacts(script, &first.text, &expected, &raw).is_empty()
                     || heard.is_empty()
                     || scores(&expected, &heard, &cmp).2 < 0.9
                 {
@@ -1627,6 +1846,10 @@ fn qa(args: &[String]) -> Result<Value, Value> {
         json!({"total":reports.len(),"ok":count("ok"),"warn":count("warn"),"fail":count("fail")});
     let mut full = json!({"schema_version":1,"episode_id":project.episode_id,
         "passed":passed,"counts":counts,"lines":reports,"mix":mixed});
+    if let Some(mut environment) = whisper_environment {
+        environment["settings"]["verify_all"] = json!(verify_all);
+        full["whisper_environment"] = environment;
+    }
     let written = if let Some(target) = target {
         if protected.contains(&target)
             || fs::canonicalize(&target).is_ok_and(|path| protected.contains(&path))

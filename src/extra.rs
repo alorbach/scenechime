@@ -10,7 +10,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "qa",
-        "qa <project> [--lines <ids>] [--transcripts <json> | --model <path>] [--aliases <file>] [--dry-run | --apply]",
+        "qa <project> [--lines <ids>] [--transcripts <json> | --model <path> [--verify-all]] [--second-transcripts <json>] [--aliases <file>] [--dry-run | --apply]",
     ),
     (
         "align",

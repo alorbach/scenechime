@@ -141,9 +141,12 @@ fn legacy_keys_numbers_and_non_latin_artifacts_are_reported() {
         ],
     );
     assert_eq!(result["lines"][0]["state"], "ok");
-    assert_eq!(result["lines"][1]["state"], "fail");
+    let foreign = &result["lines"][1];
+    assert_eq!(foreign["state"], "fail");
+    assert_eq!(foreign["retake_suggested"], false);
+    assert_eq!(result["passed"], false);
     assert!(
-        result["lines"][1]["findings"]
+        foreign["findings"]
             .as_array()
             .unwrap()
             .iter()
@@ -443,14 +446,7 @@ fn short_lines_distinguish_minor_variation_artifacts_and_real_mismatches() {
             1000,
             "warn",
         ),
-        (
-            "071",
-            "rief Ronja.",
-            "RIF, RONJA",
-            "RIF, RONJA",
-            1000,
-            "warn",
-        ),
+        ("071", "rief Ronja.", "RIFRONJA", "RIF, RONJA", 1000, "warn"),
         (
             "unregistered_subject",
             "sagte Oma.",
@@ -589,4 +585,184 @@ fn short_lines_distinguish_minor_variation_artifacts_and_real_mismatches() {
     let saved: Value =
         serde_json::from_slice(&fs::read(root.join("short-qa-qa-report.json")).unwrap()).unwrap();
     assert_eq!(saved["lines"], result["lines"]);
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn unreliable_transcripts_leave_clean_evidence_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    wave(&root.join("take.wav"));
+    let mut project = fixture();
+    project["cues"][0]["text"] = json!("Ruf nach Ada.");
+    project["cues"][1]["text"] = json!("Geh jetzt heim.");
+    write_json(root, "episode.json", &project);
+    write_json(
+        root,
+        "first.json",
+        &json!({"001":"RON Jan, RON Jan, RON Jan, RON Jan", "002":"Bleib lieber hier."}),
+    );
+    write_json(
+        root,
+        "second.json",
+        &json!({"001":"Ruf nach Ada. 한글.", "002":"Geh сейчас heim."}),
+    );
+    let args = [
+        "qa",
+        "episode.json",
+        "--transcripts",
+        "first.json",
+        "--second-transcripts",
+        "second.json",
+        "--details",
+    ];
+    let result = invoke(root, &args);
+    let first = &result["lines"][0];
+    assert_eq!(first["state"], "warn", "{first}");
+    for code in ["transcript_repetition", "non_latin_transcript"] {
+        assert!(
+            first["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|finding| finding["code"] == code),
+            "{first}"
+        );
+    }
+    let second = &result["lines"][1];
+    assert_eq!(second["state"], "fail", "{second}");
+    for code in ["transcript_mismatch", "non_latin_transcript"] {
+        assert!(
+            second["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|finding| finding["code"] == code),
+            "{second}"
+        );
+    }
+    let mut reversed = args;
+    reversed.swap(3, 5);
+    let result = invoke(root, &reversed);
+    assert_eq!(result["lines"][0]["state"], "warn");
+    assert_eq!(result["lines"][1]["state"], "fail");
+
+    project["cues"][0]["text"] = json!("Takt eins, Takt eins, Takt eins, Takt eins.");
+    write_json(root, "episode.json", &project);
+    write_json(
+        root,
+        "first.json",
+        &json!({"001":"Takt 1, Takt 1, Takt 1, Takt 1", "002":"Geh jetzt heim."}),
+    );
+    write_json(
+        root,
+        "second.json",
+        &json!({"001":"Takt eins, Takt eins, Takt eins, Takt eins", "002":"Bleib hier."}),
+    );
+    let result = invoke(root, &args);
+    assert_eq!(result["lines"][0]["state"], "ok");
+    let second = &result["lines"][1];
+    assert_eq!(second["state"], "warn", "{second}");
+    assert!(
+        second["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["code"] == "transcription_disagreement"),
+        "{second}"
+    );
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn missing_or_unreliable_passes_keep_verification_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    wave(&root.join("take.wav"));
+    let mut project = fixture();
+    write_json(root, "episode.json", &project);
+    write_json(root, "first.json", &json!({"002":"Geh сейчас heim."}));
+    write_json(
+        root,
+        "second.json",
+        &json!({"001":"Sie hat 21 Sterne.", "002":"Geh сейчас heim."}),
+    );
+    let args = [
+        "qa",
+        "episode.json",
+        "--transcripts",
+        "first.json",
+        "--second-transcripts",
+        "second.json",
+        "--details",
+    ];
+    let result = invoke(root, &args);
+    let first = &result["lines"][0];
+    assert!(first["hypothesis"].is_null());
+    assert_eq!(first["state"], "warn", "{first}");
+    assert_eq!(
+        first["findings"],
+        json!([{"code":"transcription_disagreement","severity":"warn"}])
+    );
+    let second = &result["lines"][1];
+    assert_eq!(second["state"], "fail", "{second}");
+    assert_eq!(second["retake_suggested"], false);
+    assert_eq!(result["passed"], false);
+    assert_eq!(
+        second["findings"],
+        json!([
+            {"code":"non_latin_transcript","severity":"warn"},
+            {"code":"transcription_unreliable","severity":"fail"}
+        ])
+    );
+
+    project["cues"][0]["asset"] = json!("missing.wav");
+    write_json(root, "episode.json", &project);
+    let result = invoke(root, &args);
+    let first = &result["lines"][0];
+    assert_eq!(first["state"], "fail", "{first}");
+    assert_eq!(first["retake_suggested"], true);
+    assert_eq!(
+        first["findings"],
+        json!([
+            {"code":"audio_missing","severity":"fail"},
+            {"code":"transcription_disagreement","severity":"warn"}
+        ])
+    );
+}
+
+#[test]
+fn verify_all_preview_requires_a_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_json(root, "episode.json", &fixture());
+    let result = invoke(
+        root,
+        &[
+            "qa",
+            "episode.json",
+            "--model",
+            "local-model",
+            "--verify-all",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(result["verify_all"], true);
+    let offline = Command::new(env!("CARGO_BIN_EXE_scenechime"))
+        .current_dir(root)
+        .args([
+            "qa",
+            "episode.json",
+            "--transcripts",
+            "heard.json",
+            "--verify-all",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!offline.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&offline.stdout).unwrap()["error"]["code"],
+        "qa_verify_all_requires_model"
+    );
 }
